@@ -6,10 +6,10 @@ See the [documentation](docs/README.md) and [changelog](CHANGELOG.md).
 
 ## Local release packages
 
-The local 0.4.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
+The local 0.4.1 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
 
 - **macOS** — Extract the ZIP and open `DevSweep/DevSweep.app`. Run the CLI from `DevSweep/DevSweep.app/Contents/MacOS/devsweep`. This local build is ad-hoc signed. Developer ID signing and notarization are still required for public distribution. Gatekeeper can block downloaded copies.
-- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.4.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
+- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.4.1_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
 
 Start with a project folder and inspect the results. Only enable Cargo metadata for projects you trust. Docker volumes are protected even when unattached. Read the cleanup rules below before confirming a plan.
 
@@ -67,10 +67,10 @@ Keep new detectors inventory-only until their cleanup scope and revalidation rul
 
 | Consumer | Dependencies |
 |---|---|
-| Argument parser | `VolumeSampler` and `SettingsStore` |
+| Argument parser | `VolumeSampler`, `SettingsStore` and the [rule service](src/app/rule_service.hpp) |
 | Session | [Inventory and cleanup services](src/app/resources.hpp), monitoring, [settings, history and journal interfaces](src/app/state.hpp), and a clock for plan expiry |
 | [MonitoringService](src/app/monitoring.cpp) | Volume sampling and history recording. It can run during a scan and has no cleanup interface. |
-| [LocalInventory](src/app/discovery.cpp) | A provider registry and an optional [rule factory](src/providers/rules.hpp). Each root gets its own runtime. |
+| [LocalInventory](src/app/discovery.cpp) | A provider registry and an optional [rule factory](src/providers/rules.hpp). Each rule gets a separate interpreter per root. |
 | [ProviderRegistry](src/providers/registry.cpp) | [Filesystem](src/providers/filesystem.hpp) and [ProcessRunner](src/providers/process.hpp) adapters |
 
 The registry resolves cache roots before the directory walk to prevent double counting. Optional detectors run after the walk. Add inventory-only providers to the detector table with their opt-in flag and inspection function. A cleanup operation needs an explicit typed binding in [actions.cpp](src/providers/actions.cpp) for preview and execution. The session owns confirmation, revalidates the operation and scope under the OS lock, and requires a journal receipt before execution.
@@ -97,7 +97,9 @@ devsweep scan ROOT [ROOT ...] [--progress] [--days 30]
 devsweep scan ROOT --target-gib 50 --pin ROOT/active
 devsweep scan ROOT --unpin ROOT/active --caches --docker --temp
 devsweep scan ROOT --json --log-json
-devsweep scan ROOT --rules ./inventory.lua --json
+devsweep rules validate docs/examples/rules/*.lua --json
+devsweep scan ROOT --rules docs/examples/rules/nextjs.lua --rules docs/examples/rules/vite.lua
+devsweep scan ROOT --user-rules --json
 devsweep monitor ROOT [ROOT ...] --json
 devsweep scan ROOT --monitor-seconds 300
 devsweep history --json
@@ -106,6 +108,8 @@ devsweep clean ROOT --trust-cargo --select /absolute/path/to/target/debug
 ~~~
 
 Replace `ROOT` with a directory containing the projects. Repeat `--select` for several items and use the physical path or full image ID shown in the inventory. Use `--caches` or `--docker` on the preview and clean commands to include those providers. Tool calls time out after 10 seconds by default. Override with `--timeout-ms N`.
+
+Lua rules are opt-in. Repeat `--rules FILE` for individual scripts or use `--user-rules` for reviewed scripts in `~/.devsweep/rules/`. Run `devsweep rules validate` to check that directory without scanning projects. In the desktop, open **Rules**, select files, then use **Validate selected** and **Apply**. See the [rule guide and examples](docs/how-to/inventory-rules.md).
 
 `preview` cannot authorize a later invocation. `clean` scans again, shows the plan and requires its exact confirmation phrase in an interactive terminal. Plans expire after five minutes. Stop builds and other writers first. Cleanup is irreversible. DevSweep rechecks identity, contents, pins and tool scope under a per-user lock, but another program could start writing after the checks. An interrupted or failed tool may have removed some data. Inspect the receipt and renewed inventory before retrying. Ctrl+C requests cancellation.
 
@@ -128,7 +132,7 @@ Use `--log-json` on the CLI or desktop for DevSweep diagnostics on standard erro
 | Python | Inspect virtual environments with `pyvenv.cfg`, scripts and libraries. Bytecode caches require a Python source or project marker beside `__pycache__` and a `.pyc` inside. |
 | Gradle and Maven | Inspect generated subdirectories in Gradle `build` or Maven `target` beside the corresponding manifest. Generic output directory names alone do not qualify. |
 | Composer | Inspect `vendor` beside `composer.json` when both autoload and Composer metadata are present. |
-| `--rules FILE` | Run an explicit [Lua inventory detector](docs/how-to/inventory-rules.md) in the CLI or desktop. Each custom finding is inspect-only. |
+| `--rules FILE`, `--user-rules` | Run up to 16 [Lua detectors](docs/how-to/inventory-rules.md) in order. Each custom finding is inspect-only. |
 | `--caches` | Queries installed dotnet, npm and Go from a neutral directory. Each NuGet kind, npm content cache, Go build cache and Go module cache has its own whole-cache review. Nonstandard paths can be inspection-only. npm cleanup requires version 11. Clearing downloads can break offline builds. |
 | `--docker` | Uses Docker context inspection and curl over a local Unix socket. Engine figures stay separate from host estimates. Only unreferenced images with full IDs and known shared sizes qualify. Stopped containers count. Volumes stay protected. Aggregate fallback data cannot authorize actions. |
 | `--temp` | Only user-owned, singly linked `~/.devsweep/tmp/devsweep-*.tmp` files at least seven days old are listed. Inspection only. |
@@ -163,7 +167,7 @@ meson test -C out/release-build --print-errorlogs
 python3 packaging/package.py out/release-build out/release
 ~~~
 
-Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.4.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory and workflow scripts against the packaged CLI.
+Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.4.1_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
 
 ### Prepare a new version
 

@@ -11,7 +11,7 @@ DevSweep ranks developer storage by volume, shows the gap to a free-space target
 
 ## Customize a scan
 
-- [Write a Lua inventory rule](how-to/inventory-rules.md) — identify generated directories by their project markers.
+- [Write and validate Lua rules](how-to/inventory-rules.md) — select detectors in the CLI or desktop and try the [example rules](examples/rules/).
 
 ## Resolve a problem
 
