@@ -1,5 +1,11 @@
 # DevSweep changes
 
+## 0.11.0
+
+- Mark unfinished cleanup receipts as uncertain after the cleanup lock is released. Recovery never repeats an operation.
+- Check targets, settings and plan expiry after the journal write and before dispatch.
+- Compare per-item estimates with observed changes in available space in the desktop, CLI and JSON history.
+
 ## 0.10.0
 
 - Skip per-file metadata requests in verified flat source folders and use persistent directory hints on desktop restart.
