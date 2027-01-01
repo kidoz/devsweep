@@ -1,0 +1,13 @@
+# DevSweep changes
+
+## 0.3.1
+
+- Keep pins and storage targets when upgrading settings. Configure sampling with --monitor-seconds. Reject invalid settings and conflicting edits.
+- Reduce sorting, allocation and SQLite work during scans. Ignore version control metadata changes when scheduling refreshes.
+- Check keyboard cancellation when the review opens and exercise concurrent diagnostics, filesystem changes and cancellation.
+- Validate package metadata and checksums together and generate release notes from the changelog.
+
+## 0.3.0
+
+- Added JSON reports, structured diagnostics, native filesystem notifications, more project detectors, dashboard search and storage history.
+- Added Debian x86-64 packages alongside Debian ARM64 and macOS Apple silicon.

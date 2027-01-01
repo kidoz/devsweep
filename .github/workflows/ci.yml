@@ -1,5 +1,5 @@
 name: DevSweep
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 
@@ -54,6 +54,7 @@ jobs:
       - run: |
           meson compile -C out
           meson test -C out --print-errorlogs
+          meson test -C out dashboard session dependencies 'native changes' --repeat 5 --print-errorlogs
           python3 packaging/package.py out out/release
           ditto -x -k out/release/*.zip "$RUNNER_TEMP/extracted"
           app="$RUNNER_TEMP/extracted/DevSweep/DevSweep.app"
@@ -92,7 +93,7 @@ jobs:
         run: |
           useradd -m tester
           mkdir /work
-          cp -R src assets tests packaging meson.build meson.options subprojects README.md /work/
+          cp -R src assets docs tests packaging meson.build meson.options subprojects README.md CHANGELOG.md /work/
           chown -R tester:tester /work
           cd /work
           runuser -u tester -- env PATH="/opt/build/bin:$PATH" sh -e <<'EOF'
@@ -103,6 +104,7 @@ jobs:
           meson setup build --buildtype=release --wrap-mode=nodownload -Dwerror=true -Ddesktop=enabled -Dhistory=enabled -Dnodalkit:vulkan=disabled
           meson compile -C build
           meson test -C build --print-errorlogs
+          meson test -C build dashboard session dependencies 'native changes' --repeat 5 --print-errorlogs
           python3 packaging/package.py build artifacts
           EOF
       - name: Verify the installed package and the Wayland accessibility tree
@@ -110,7 +112,8 @@ jobs:
           cd /work
           dpkg --path-include='/usr/share/doc/devsweep/*' -i artifacts/*.deb
           test -z "$(dpkg -V devsweep)"
-          ldd /usr/bin/devsweep-desktop | grep libNodalKit
+          test -f /usr/share/doc/devsweep/docs/README.md
+          ldd /usr/bin/devsweep-desktop | grep 'libNodalKit.so => /'
           runuser -u tester -- sh -e <<'EOF'
           export XDG_RUNTIME_DIR=$(mktemp -d) WAYLAND_DISPLAY=devsweep
           weston -B headless --socket=devsweep --idle-time=0 &
@@ -129,17 +132,16 @@ jobs:
     needs: [cli, sanitizers, desktop, wayland]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: package-*
           merge-multiple: true
           path: packages
       - run: |
+          python3 packaging/release.py assemble packages
+          python3 packaging/release.py verify packages
           cd packages
-          test -f devsweep-*-macos-arm64.zip
-          test -f devsweep_*_amd64.deb
-          test -f devsweep_*_arm64.deb
-          sha256sum *.zip *.deb > SHA256SUMS
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:

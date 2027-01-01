@@ -25,7 +25,9 @@ def wrap_dir(name):
 
 
 def copy_readme(directory):
-    shutil.copy(ROOT / "README.md", directory)
+    for document in ("README.md", "CHANGELOG.md"):
+        shutil.copy(ROOT / document, directory)
+    shutil.copytree(ROOT / "docs", directory / "docs")
     (directory / "assets").mkdir()
     shutil.copy(ROOT / "assets/logo.svg", directory / "assets")
 
@@ -160,7 +162,7 @@ Description: Developer storage inventory and reviewed cleanup
  Includes a command line tool and a Wayland desktop application.
 """)
     archive = dest / f"devsweep_{version}_{arch}.deb"
-    output("dpkg-deb", "--build", "--root-owner-group", root, archive)
+    output("dpkg-deb", "-Zxz", "--build", "--root-owner-group", root, archive)
     return archive
 
 
@@ -171,6 +173,13 @@ def main():
     args = parser.parse_args()
     info = args.build / "meson-info"
     project = json.loads((info / "intro-projectinfo.json").read_text())
+    options = json.loads((info / "intro-buildoptions.json").read_text())
+    if not any(o["name"] == "buildtype" and o["value"] == "release" for o in options):
+        parser.error("Use a release build")
+    if not (ROOT / "CHANGELOG.md").read_text().startswith(
+        "# DevSweep changes\n\n## " + project["version"] + "\n"
+    ):
+        parser.error("Reconfigure the build to match the release changelog")
     if project["descriptive_name"] != "devsweep" or not {
         "nodalkit",
         "sqlite3",
