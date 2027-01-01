@@ -4,10 +4,10 @@ DevSweep ranks developer storage by volume, shows the gap to a free-space target
 
 ## Local release packages
 
-The 0.2.0 release candidate targets Apple silicon on macOS 26 or newer and ARM64 Debian 13 with Wayland. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing both packages.
+The local 0.3.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
 
 - **macOS** — Extract the ZIP and open `DevSweep/DevSweep.app`. Run the CLI from `DevSweep/DevSweep.app/Contents/MacOS/devsweep`. This local build is ad-hoc signed. Developer ID signing and notarization are still required for public distribution. Gatekeeper can block downloaded copies.
-- **Debian** — Install with `sudo apt install ./devsweep_0.2.0_arm64.deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
+- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.3.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
 
 Start with a project folder and inspect the results. Only enable Cargo metadata for projects you trust. Docker volumes are protected even when unattached. Read the cleanup rules below before confirming a plan.
 
@@ -40,6 +40,10 @@ To prepare an offline build, run `meson subprojects download json-c sqlite3 noda
 Before running the repository's strict workspace validator, use `meson subprojects purge --confirm json-c` if the downloaded sources are unmodified. The validator checks upstream test symlinks and issue templates even in ignored directories. This removes the extracted json-c tree, keeps the verified archives, and lets the next build restore it offline.
 
 Launch without arguments to enter an absolute folder path. Use the sidebar to opt into additional providers. The app scans project folders on opening and refreshes stale inventory when idle. **No items are selected for cleanup by default.** Choose a row to read its evidence and consequences, add eligible rows to review, then review the exact scopes. Cancel is the default dialog response.
+
+Filter the current results by type, path, owner or status. Matching ignores ASCII case. Filtering preserves items already in review. The storage bar shows used space for the displayed volume. Use **Next volume** to cycle between volumes. **History** plots available GiB for that volume in sample order, with up to 50 recent samples across all volumes. The details pane lists the measurements and up to 50 recent receipts. Select a category to return to the table.
+
+The dashboard watches project roots with FSEvents on macOS and inotify on Linux. It waits for two quiet seconds and at least 30 seconds between scan starts. It defers refresh while you inspect a row, have review items, view history or use a dialog. Project-only scans with active watches reconcile every six hours. External providers or unavailable watches retain a 30-minute interval. Linux falls back to timed refresh if it cannot watch the tree within 8,192 directories or the OS watch limit. A filesystem event can trigger inventory only. Use **Scan** to refresh immediately.
 
 ## Project layout
 
@@ -89,8 +93,9 @@ Formatting covers `src/` and `tests/`. Run Meson setup before `just lint`. It ch
 devsweep scan ROOT [ROOT ...] [--progress] [--days 30]
 devsweep scan ROOT --target-gib 50 --pin ROOT/active
 devsweep scan ROOT --unpin ROOT/active --caches --docker --temp
-devsweep monitor ROOT [ROOT ...]
-devsweep history
+devsweep scan ROOT --json --log-json
+devsweep monitor ROOT [ROOT ...] --json
+devsweep history --json
 devsweep preview ROOT --trust-cargo --select /absolute/path/to/target/debug
 devsweep clean ROOT --trust-cargo --select /absolute/path/to/target/debug
 ~~~
@@ -99,12 +104,25 @@ Replace `ROOT` with a directory containing the projects. Repeat `--select` for s
 
 `preview` cannot authorize a later invocation. `clean` scans again, shows the plan and requires its exact confirmation phrase in an interactive terminal. Plans expire after five minutes. Stop builds and other writers first. Cleanup is irreversible. DevSweep rechecks identity, contents, pins and tool scope under a per-user lock, but another program could start writing after the checks. An interrupted or failed tool may have removed some data. Inspect the receipt and renewed inventory before retrying. Ctrl+C requests cancellation.
 
+### Machine-readable reports
+
+Add `--json` to any CLI command for schema version 1. Standard output contains one JSON document with `schema_version` and `type`. Monitoring streams one document per line. Times are Unix seconds and sizes are bytes. Unknown measurements are null. Reports contain local paths and can include provider messages. Invalid UTF-8 bytes in filenames appear as replacement characters, so verify such paths manually.
+
+- Scans include volumes, provider status, resources, eligibility, issues and skipped counts. Check the process exit status and provider coverage before using the results.
+- Previews add a revision, item scopes, consequences and per-volume estimates. Cleanup adds outcomes and the refreshed scan when available. It still requires a terminal on stdin and stdout. The review and confirmation prompt use the terminal separately from the JSON result. Redirected and unattended cleanup requests are rejected.
+- History includes `samples` and `receipts` arrays. Request errors use type `error` with a message.
+
+Use `--log-json` on the CLI or desktop for DevSweep diagnostics on standard error. Each line records a timestamp, event type, status and count, plus a provider name when applicable. Diagnostics omit resource paths and raw tool output. The CLI also emits structured progress on stderr when combining `--progress` with JSON reporting.
+
 ## Coverage and cleanup rules
 
 | Provider | Scope |
 |---|---|
 | Cargo | Project scans identify debug and release profiles by manifest and output markers. Only use `--trust-cargo` for trusted roots. It runs frozen Cargo metadata in the discovered workspaces and resolves custom target and build paths. Only standard, unshared debug profiles with a matching `dev` dry run can be cleaned. The age threshold defaults to 30 days. `--days N` changes the threshold and filters by last observed write. |
 | Node, .NET, Meson, CMake | Inspect-only matches include manifest-adjacent installations and outputs, Meson metadata, and CMake caches with generated files. Mixed or edited contents may be irreplaceable. |
+| Python | Inspect virtual environments with `pyvenv.cfg`, scripts and libraries. Bytecode caches require a Python source or project marker beside `__pycache__` and a `.pyc` inside. |
+| Gradle and Maven | Inspect generated subdirectories in Gradle `build` or Maven `target` beside the corresponding manifest. Generic output directory names alone do not qualify. |
+| Composer | Inspect `vendor` beside `composer.json` when both autoload and Composer metadata are present. |
 | `--caches` | Queries installed dotnet, npm and Go from a neutral directory. Each NuGet kind, npm content cache, Go build cache and Go module cache has its own whole-cache review. Nonstandard paths can be inspection-only. npm cleanup requires version 11. Clearing downloads can break offline builds. |
 | `--docker` | Uses Docker context inspection and curl over a local Unix socket. Engine figures stay separate from host estimates. Only unreferenced images with full IDs and known shared sizes qualify. Stopped containers count. Volumes stay protected. Aggregate fallback data cannot authorize actions. |
 | `--temp` | Only user-owned, singly linked `~/.devsweep/tmp/devsweep-*.tmp` files at least seven days old are listed. Inspection only. |
@@ -119,11 +137,13 @@ A plain project scan invokes no project tools. Providers use executables found i
 
 ## Verification coverage
 
-Meson runs detector fixtures, session and alert checks, and, with SQLite, confirmation, tool, journal, revalidation and disposable Cargo workflows. The desktop suite exercises SDK consumption, selection announcements, filtering, default focus on Cancel and a rendered review with a fake cache.
+Meson runs detector fixtures, JSON report and diagnostics checks, native filesystem notification and refresh timing tests, session and alert checks, and, with SQLite, confirmation, tool, journal, revalidation and disposable Cargo workflows. The desktop suite exercises SDK consumption, selection announcements, filtering, default focus on Cancel and a rendered review with a fake cache.
 
 - The normal Docker tests simulate engine responses. For a live local engine, run `python3 tests/live_docker.py ui/devsweep` separately after Meson finishes. The test creates a labeled image, an empty volume and a container it never starts. It checks protection of the volume and a newly referenced image, then confirms removal of the isolated image and clears its own fixtures. Cleanup tests share the same per-user lock as the application.
 - Under Wayland, run `dbus-run-session -- /usr/bin/python3 tests/atspi.py ui/devsweep-desktop` with AT-SPI, PyGObject and its Atspi bindings installed. This tests the live accessibility tree, focus and a filter action in a private bus session.
 - Run `python3 tests/million.py out/devsweep` on a machine with room for one million temporary entries to check mid-scan cancellation, the final entry count and peak RSS below 128 MiB.
+
+CI downloads the pinned wraps in a clean checkout, then configures with `--wrap-mode=nodownload`. It checks full and minimal configurations, runs the CLI with AddressSanitizer and UndefinedBehaviorSanitizer, tests the macOS bundle and both installed Debian packages, and assembles the three packages with a verified `SHA256SUMS` file in the `devsweep-verified` workflow artifact. The workflow does not publish releases.
 
 ## Build a local package
 
@@ -137,4 +157,4 @@ meson test -C out/release-build --print-errorlogs
 python3 packaging/package.py out/release-build out/release
 ~~~
 
-Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.2.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory and workflow scripts against the packaged CLI. After collecting both packages, run `shasum -a 256 *.zip *.deb > SHA256SUMS` in their directory.
+Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.3.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory and workflow scripts against the packaged CLI. After collecting all three packages, run `shasum -a 256 *.zip *.deb > SHA256SUMS` in their directory.
