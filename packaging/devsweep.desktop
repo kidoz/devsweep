@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DevSweep
+Comment=Inspect developer storage and review cleanup
+Exec=devsweep-desktop
+Icon=devsweep
+Terminal=false
+Categories=Development;Utility;

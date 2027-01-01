@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <title>DevSweep</title>
+  <defs>
+    <linearGradient id="shell" x2=".35" y2="1">
+      <stop stop-color="#203d64"/>
+      <stop offset=".58" stop-color="#102044"/>
+      <stop offset="1" stop-color="#09112c"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".25" y2="1">
+      <stop stop-color="#567ca2"/>
+      <stop offset="1" stop-color="#182642"/>
+    </linearGradient>
+    <linearGradient id="brush" x1=".8" y1=".1" x2=".25" y2="1">
+      <stop stop-color="#7fffe2"/>
+      <stop offset=".45" stop-color="#16dfd2"/>
+      <stop offset="1" stop-color="#249bff"/>
+    </linearGradient>
+    <linearGradient id="handle" x1=".1" y1="1" x2=".9" y2="0">
+      <stop stop-color="#08b7d3"/>
+      <stop offset=".75" stop-color="#39f5d1"/>
+      <stop offset="1" stop-color="#96ffe2"/>
+    </linearGradient>
+  </defs>
+
+  <path fill="url(#shell)" stroke="url(#rim)" stroke-width="1.5"
+        d="M47 5H81Q105 5 114 14T123 47V81Q123 105 114 114T81 123H47Q23 123 14 114T5 81V47Q5 23 14 14T47 5Z"/>
+  <path fill="none" stroke="#f4fcff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"
+        d="M31 32L47 46 31 60"/>
+
+  <path fill="url(#handle)" d="M64 59L92 26A6.5 6.5 0 0 1 102 34L75 67Z"/>
+  <path fill="#f4fcff" d="M53 59L57 54Q61 49 67 53L83 66Q88 70 84 76L81 81Z"/>
+  <path fill="url(#brush)" d="M50 63L78 85Q73 98 58 101Q62 95 63 87Q59 96 49 102
+    H41Q49 93 50 79Q45 94 32 102H22Q19 102 21 99Q30 90 33 80Q37 68 50 63Z"/>
+  <path fill="#93ffe5" d="M97 78Q99 89 109 91Q99 93 97 104Q95 93 85 91Q95 89 97 78Z"/>
+</svg>

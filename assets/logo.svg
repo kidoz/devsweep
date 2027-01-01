@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="616" height="112" viewBox="0 0 616 112" role="img" aria-labelledby="name">
+  <title id="name">DevSweep</title>
+  <style>
+    .ink { fill: #142547 }
+    .accent { fill: #027d86 }
+    @media (prefers-color-scheme: dark) {
+      .ink { fill: #f0f7ff }
+      .accent { fill: #48e6ce }
+    }
+  </style>
+  <defs>
+    <linearGradient id="sweep" x1=".85" y1="0" x2=".2" y2="1">
+      <stop stop-color="#22ecc1"/>
+      <stop offset=".5" stop-color="#06bcbd"/>
+      <stop offset="1" stop-color="#217bff"/>
+    </linearGradient>
+    <path id="e" fill-rule="evenodd" d="M50 46H14C15 53 19 57 27 57Q35 57 40 51L49 58
+      Q42 68 26 68C10 68 0 58 0 42S11 16 26 16C42 16 52 28 50 46Z
+      M14 37H37Q36 27 26 27Q16 27 14 37Z"/>
+  </defs>
+
+  <g transform="translate(-12 -12) scale(1.05)">
+    <path fill="url(#sweep)" d="M64 59L92 26A6.5 6.5 0 0 1 102 34L75 67Z"/>
+    <path class="ink" d="M27 36A5.5 5.5 0 0 1 35 28L51 42Q55 46 51 50L35 64A5.5 5.5 0 0 1 27 56L39 46Z
+      M53 59L57 54Q61 49 67 53L83 66Q88 70 84 76L81 81Z"/>
+    <path fill="url(#sweep)" d="M50 63L78 85Q73 98 58 101Q62 95 63 87Q59 96 49 102
+      H41Q49 93 50 79Q45 94 32 102H22Q19 102 21 99Q30 90 33 80Q37 68 50 63Z"/>
+    <path class="accent" d="M97 78Q99 89 109 91Q99 93 97 104Q95 93 85 91Q95 89 97 78Z"/>
+  </g>
+
+  <g transform="translate(126 21)" fill-rule="evenodd">
+    <g class="ink">
+      <path d="M0 0H25C46 0 60 13 60 33S46 67 25 67H0Z
+               M15 13V54H25C38 54 45 46 45 33S38 13 25 13Z"/>
+      <use xlink:href="#e" x="65"/>
+      <path d="M116 17H131L143 52L155 17H170L150 67H136Z"/>
+    </g>
+    <g class="accent" transform="translate(7 0)">
+      <path d="M223 10L214 20Q207 12 196 12C190 12 186 14 186 19
+        C186 30 225 24 225 47C225 60 214 68 198 68Q179 68 169 56L179 46
+        Q187 55 199 55C206 55 210 53 210 48C210 37 171 43 171 20
+        C171 7 182 -1 197 -1Q213 -1 223 10Z"/>
+      <path d="M227 17H241L250 50L260 17H272L282 50L291 17H305L289 67H276L266 36L256 67H243Z"/>
+      <use xlink:href="#e" x="307"/>
+      <use xlink:href="#e" x="362"/>
+      <path d="M419 17H433V23Q439 16 449 16C463 16 473 27 473 42S463 68 449 68
+        Q439 68 433 61V85H419Z M433 42C433 61 459 61 459 42S433 23 433 42Z"/>
+    </g>
+  </g>
+</svg>
