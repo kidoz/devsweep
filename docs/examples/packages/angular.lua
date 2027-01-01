@@ -1,9 +1,10 @@
--- devsweep-package {"format":1,"id":"angular","name":"Angular cache","version":"1.0.0","api_version":2,"requires":[]}
+-- devsweep-package {"format":1,"id":"angular","name":"Angular cache","version":"1.1.0","api_version":2,"requires":[]}
 return {
   api_version = 2,
   id = "angular",
   name = "Angular cache",
-  version = "1.0.0",
+  version = "1.1.0",
+  incremental = true,
   markers = {"angular.json", "cache"},
   parameters = {folder = ".angular"},
   detect = function(d, params)

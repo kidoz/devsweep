@@ -1,9 +1,10 @@
--- devsweep-package {"format":1,"id":"static","name":"Static site","version":"1.0.0","api_version":2,"requires":[]}
+-- devsweep-package {"format":1,"id":"static","name":"Static site","version":"1.1.0","api_version":2,"requires":[]}
 return {
   api_version = 2,
   id = "static",
   name = "Static site",
-  version = "1.0.0",
+  version = "1.1.0",
+  incremental = true,
   markers = {"site.toml", "index.html"},
   parameters = {folder = "public"},
   detect = function(d, params)

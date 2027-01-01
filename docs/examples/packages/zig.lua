@@ -1,9 +1,10 @@
--- devsweep-package {"format":1,"id":"zig","name":"Zig cache","version":"1.0.0","api_version":2,"requires":[]}
+-- devsweep-package {"format":1,"id":"zig","name":"Zig cache","version":"1.1.0","api_version":2,"requires":[]}
 return {
   api_version = 2,
   id = "zig",
   name = "Zig cache",
-  version = "1.0.0",
+  version = "1.1.0",
+  incremental = true,
   markers = {"build.zig", "o"},
   parameters = {folder = ".zig-cache"},
   detect = function(d, params)
