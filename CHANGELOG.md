@@ -1,5 +1,11 @@
 # DevSweep changes
 
+## 0.4.1
+
+- Run independent Lua detectors with repeated --rules FILE or opt in to ~/.devsweep/rules with --user-rules.
+- Validate versioned rules using devsweep rules validate and manage active rules in the dashboard.
+- Include sample inventory rules for Next.js, Vite, Flutter and SvelteKit.
+
 ## 0.4.0
 
 - Add opt-in Lua inventory detectors to the CLI and dashboard with --rules FILE. Custom findings are inspect-only.
