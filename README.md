@@ -6,10 +6,10 @@ See the [documentation](docs/README.md) and [changelog](CHANGELOG.md).
 
 ## Local release packages
 
-The local 0.3.1 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
+The local 0.4.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
 
 - **macOS** — Extract the ZIP and open `DevSweep/DevSweep.app`. Run the CLI from `DevSweep/DevSweep.app/Contents/MacOS/devsweep`. This local build is ad-hoc signed. Developer ID signing and notarization are still required for public distribution. Gatekeeper can block downloaded copies.
-- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.3.1_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
+- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.4.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
 
 Start with a project folder and inspect the results. Only enable Cargo metadata for projects you trust. Docker volumes are protected even when unattached. Read the cleanup rules below before confirming a plan.
 
@@ -17,9 +17,9 @@ Start with a project folder and inspect the results. Only enable Cargo metadata 
 
 Use macOS or Linux with C and C++20 compilers, Meson 1.1 or newer, Ninja, pkg-config and Python 3 for the tests. The desktop requires Meson 1.11 or newer. Git and a Cargo installation with verbose dry-run support enable the disposable Cargo integration test.
 
-Meson fetches and verifies pinned sources from [subprojects/](subprojects/) on first setup. It builds json-c 0.18 and SQLite 3.54.1 as static libraries and NodalKit 0.9.1 as a shared library. NodalKit builds only its library as a Meson subproject, so the desktop build skips its examples, tests, tools and Catch2 dependency. The desktop uses this wrapped library directly, so no separate SDK installation is needed. Platform dependencies still come from the OS, including the Wayland and font development packages for a Linux desktop.
+Meson fetches and verifies pinned sources from [subprojects/](subprojects/) on first setup. It builds json-c 0.18, SQLite 3.54.1 and Lua 5.5.1 as static libraries and NodalKit 0.9.1 as a shared library. NodalKit builds only its library as a Meson subproject, so the desktop build skips its examples, tests, tools and Catch2 dependency. The desktop uses this wrapped library directly, so no separate SDK installation is needed. Platform dependencies still come from the OS, including the Wayland and font development packages for a Linux desktop.
 
-For the CLI alone, disable the desktop to skip the NodalKit download. Set `-Dhistory=disabled` to skip SQLite and build for inventory only.
+For the CLI alone, disable the desktop to skip the NodalKit download. Set `-Dhistory=disabled` to skip SQLite and build for inventory only. Set `-Dlua=disabled` to omit the optional scripting runtime. Full packages include Lua.
 
 ~~~sh
 meson setup out -Ddesktop=disabled
@@ -37,7 +37,7 @@ meson test -C ui --print-errorlogs
 ./ui/devsweep-desktop "$HOME/Projects"
 ~~~
 
-To prepare an offline build, run `meson subprojects download json-c sqlite3 nodalkit` while online, then pass `--wrap-mode=nodownload` to `meson setup`. Omit unused dependencies from the download command. Use a fresh build directory when migrating from a build configured with system libraries, since Meson caches dependency choices.
+To prepare an offline build, run `meson subprojects download json-c sqlite3 lua nodalkit` while online, then pass `--wrap-mode=nodownload` to `meson setup`. Omit unused dependencies from the download command. Use a fresh build directory when migrating from a build configured with system libraries, since Meson caches dependency choices.
 
 Before running the repository's strict workspace validator, use `meson subprojects purge --confirm json-c` if the downloaded sources are unmodified. The validator checks upstream test symlinks and issue templates even in ignored directories. This removes the extracted json-c tree, keeps the verified archives, and lets the next build restore it offline.
 
@@ -70,6 +70,7 @@ Keep new detectors inventory-only until their cleanup scope and revalidation rul
 | Argument parser | `VolumeSampler` and `SettingsStore` |
 | Session | [Inventory and cleanup services](src/app/resources.hpp), monitoring, [settings, history and journal interfaces](src/app/state.hpp), and a clock for plan expiry |
 | [MonitoringService](src/app/monitoring.cpp) | Volume sampling and history recording. It can run during a scan and has no cleanup interface. |
+| [LocalInventory](src/app/discovery.cpp) | A provider registry and an optional [rule factory](src/providers/rules.hpp). Each root gets its own runtime. |
 | [ProviderRegistry](src/providers/registry.cpp) | [Filesystem](src/providers/filesystem.hpp) and [ProcessRunner](src/providers/process.hpp) adapters |
 
 The registry resolves cache roots before the directory walk to prevent double counting. Optional detectors run after the walk. Add inventory-only providers to the detector table with their opt-in flag and inspection function. A cleanup operation needs an explicit typed binding in [actions.cpp](src/providers/actions.cpp) for preview and execution. The session owns confirmation, revalidates the operation and scope under the OS lock, and requires a journal receipt before execution.
@@ -96,6 +97,7 @@ devsweep scan ROOT [ROOT ...] [--progress] [--days 30]
 devsweep scan ROOT --target-gib 50 --pin ROOT/active
 devsweep scan ROOT --unpin ROOT/active --caches --docker --temp
 devsweep scan ROOT --json --log-json
+devsweep scan ROOT --rules ./inventory.lua --json
 devsweep monitor ROOT [ROOT ...] --json
 devsweep scan ROOT --monitor-seconds 300
 devsweep history --json
@@ -126,6 +128,7 @@ Use `--log-json` on the CLI or desktop for DevSweep diagnostics on standard erro
 | Python | Inspect virtual environments with `pyvenv.cfg`, scripts and libraries. Bytecode caches require a Python source or project marker beside `__pycache__` and a `.pyc` inside. |
 | Gradle and Maven | Inspect generated subdirectories in Gradle `build` or Maven `target` beside the corresponding manifest. Generic output directory names alone do not qualify. |
 | Composer | Inspect `vendor` beside `composer.json` when both autoload and Composer metadata are present. |
+| `--rules FILE` | Run an explicit [Lua inventory detector](docs/how-to/inventory-rules.md) in the CLI or desktop. Each custom finding is inspect-only. |
 | `--caches` | Queries installed dotnet, npm and Go from a neutral directory. Each NuGet kind, npm content cache, Go build cache and Go module cache has its own whole-cache review. Nonstandard paths can be inspection-only. npm cleanup requires version 11. Clearing downloads can break offline builds. |
 | `--docker` | Uses Docker context inspection and curl over a local Unix socket. Engine figures stay separate from host estimates. Only unreferenced images with full IDs and known shared sizes qualify. Stopped containers count. Volumes stay protected. Aggregate fallback data cannot authorize actions. |
 | `--temp` | Only user-owned, singly linked `~/.devsweep/tmp/devsweep-*.tmp` files at least seven days old are listed. Inspection only. |
@@ -153,14 +156,14 @@ CI downloads the pinned wraps in a clean checkout, then configures with `--wrap-
 Use Python 3.9 or newer and run these commands on each target OS. On macOS, use the macOS 26 SDK or newer and export `MACOSX_DEPLOYMENT_TARGET=26.0` first. The wrapped toolkit requires floating-point `std::from_chars`. On Debian 13, install `dpkg-dev`, `patchelf` and `desktop-file-utils` alongside the Wayland build dependencies listed in [CI](.github/workflows/ci.yml). The dashboard tests require a Wayland display. CI uses headless Weston.
 
 ~~~sh
-meson subprojects download json-c sqlite3 nodalkit
+meson subprojects download json-c sqlite3 lua nodalkit
 meson setup out/release-build --buildtype=release --wrap-mode=nodownload -Ddesktop=enabled -Dhistory=enabled
 meson compile -C out/release-build
 meson test -C out/release-build --print-errorlogs
 python3 packaging/package.py out/release-build out/release
 ~~~
 
-Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.3.1_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory and workflow scripts against the packaged CLI.
+Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.4.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory and workflow scripts against the packaged CLI.
 
 ### Prepare a new version
 
@@ -177,3 +180,5 @@ python3 packaging/release.py assemble out/release
 python3 packaging/release.py verify out/release
 (cd out/release && shasum -a 256 -c SHA256SUMS)
 ~~~
+
+For a hosted build, follow [Prepare a release](docs/how-to/prepare-a-release.md) to verify the GitHub artifact, create a local version tag, sign and notarize the macOS app, or stage an unpublished GitHub draft.
