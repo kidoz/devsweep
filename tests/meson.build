@@ -23,3 +23,4 @@ if sqlite.found()
        is_parallel : false)
   test('plans', executable('plans-test', 'plans.cpp', dependencies : space_app_dep), is_parallel : false)
 endif
+test('native changes', executable('changes-test', 'changes.cpp', dependencies : space_app_dep))

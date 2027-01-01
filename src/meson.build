@@ -23,15 +23,22 @@ providers_dep = declare_dependency(
   dependencies : core_dep,
 )
 
+change_deps = []
+if host_machine.system() == 'darwin'
+  change_deps += dependency('appleframeworks', modules : ['CoreServices', 'CoreFoundation'])
+endif
+
 app = static_library('space_app',
   'app/application.cpp',
+  'app/changes.cpp',
   'app/discovery.cpp',
   'app/monitoring.cpp',
   'app/options.cpp',
   'app/resources.cpp',
+  'app/report.cpp',
   'app/session.cpp',
   'app/store.cpp',
-  dependencies : [providers_dep, threads, sqlite],
+  dependencies : [providers_dep, threads, sqlite, json] + change_deps,
   cpp_args : sqlite.found() ? ['-DHAVE_SQLITE'] : [],
 )
 space_app_dep = declare_dependency(
