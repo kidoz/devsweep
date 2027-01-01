@@ -9,11 +9,27 @@ class SettingsStore {
     virtual void save_settings(const Settings&) = 0;
 };
 
+struct VolumeSample {
+    std::time_t time{};
+    VolumeId volume{};
+    Bytes available{};
+};
+struct HistoryEntry {
+    std::time_t time{};
+    std::string kind, path, state, reason;
+};
+struct History {
+    std::vector<VolumeSample> samples;
+    std::vector<HistoryEntry> receipts;
+    std::string message;
+    std::string text() const;
+};
+
 // Monitoring can record samples concurrently with history reads and scans.
 class HistoryStore {
   public:
     virtual ~HistoryStore() = default;
-    virtual std::string read_history() = 0;
+    virtual History read_history() = 0;
     virtual void record_snapshot(const Snapshot&) = 0;
     virtual void record_volume(const Volume&) = 0;
 };

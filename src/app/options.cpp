@@ -22,13 +22,20 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
     auto& r = o.request;
     r.settings = store.load_settings();
     if ((desktop || o.command == "history") && i == argc) return o;
-    if (o.command != "scan" && o.command != "clean" && o.command != "monitor" && o.command != "preview")
+    if (o.command != "scan" && o.command != "clean" && o.command != "monitor" &&
+        o.command != "preview" && o.command != "history")
         throw std::runtime_error("Unknown command");
     bool persist = false;
     std::optional<Bytes> target;
     while (i < argc) {
         auto arg = next();
-        if (arg == "--caches")
+        if (!desktop && arg == "--json")
+            o.json = true;
+        else if (arg == "--log-json")
+            o.log_json = true;
+        else if (o.command == "history")
+            throw std::runtime_error("Unknown history option");
+        else if (arg == "--caches")
             r.caches = true;
         else if (arg == "--docker")
             r.docker = true;
@@ -60,6 +67,7 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
         else
             r.roots.emplace_back(fs::canonical(arg));
     }
+    if (o.command == "history" || (desktop && r.roots.empty() && o.log_json && argc == 2)) return o;
     if (r.roots.empty() || ((o.command == "clean" || o.command == "preview") && o.selections.empty()))
         throw std::runtime_error("Specify roots and explicitly select cleanup items");
     for (auto& path : r.roots) {

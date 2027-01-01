@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -23,6 +24,57 @@ class Inventory(unittest.TestCase):
 
     def scan(self):
         return subprocess.check_output([cli, 'scan', self.root], text=True)
+
+    def test_inventory_only_detectors(self):
+        for name in (
+            "py/module.py", "py/__pycache__/module.cpython-313.pyc",
+            "py/.venv/pyvenv.cfg", "py/.venv/bin/activate", "py/.venv/lib/site/p.py",
+            "app/build.gradle.kts", "app/build/classes/output",
+            "java/pom.xml", "java/target/maven-status/manifest",
+            "php/composer.json", "php/vendor/composer/installed.json", "php/vendor/autoload.php",
+            "other/__pycache__/notes.pyc", "other/target/classes/file", "other/build/outputs/log",
+            "other/pyvenv.cfg", "other/vendor/autoload.php", "app/target/classes/file",
+        ):
+            self.file(name, 10)
+        output = subprocess.run(
+            [cli, 'scan', self.root, '--json', '--log-json', '--progress'],
+            text=True, capture_output=True, check=True,
+        )
+        result = json.loads(output.stdout)
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["type"], "scan")
+        self.assertGreater(result["volumes"][0]["capacity_bytes"], 0)
+        rows = result["resources"]
+        self.assertEqual(len(rows), 5)
+        self.assertEqual({row["kind"] for row in rows},
+                         {"Python bytecode", "Python venv", "Gradle", "Maven", "Composer"})
+        for row in rows:
+            self.assertFalse(row["eligible"])
+            self.assertEqual(row["status"], "Inspect")
+            self.assertIsNone(row["estimated_bytes"])
+            self.assertGreater(row["logical_bytes"], 0)
+            self.assertTrue(row["owners"] and row["evidence"])
+        logs = [json.loads(line) for line in output.stderr.splitlines()]
+        self.assertNotIn(str(self.root), output.stderr)
+        self.assertEqual(logs[-1]["type"], "scan")
+        self.assertEqual(logs[-1]["count"], 5)
+        preview = subprocess.run(
+            [cli, "preview", self.root, "--select", rows[0]["path"], "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(preview.returncode, 2)
+        self.assertEqual(json.loads(preview.stdout)["type"], "error")
+        self.assertTrue(Path(rows[0]["path"]).exists())
+
+    def test_json_paths_and_age(self):
+        suffix = os.fsdecode(b'\xff') if sys.platform == 'linux' else '\ufffd'
+        directory = 'quote"\n' + suffix
+        self.file(directory + '/package.json')
+        self.file(directory + '/node_modules/test')
+        report = json.loads(subprocess.check_output([cli, 'scan', self.root, '--json']))
+        self.assertIn('quote"\n\ufffd', report["resources"][0]["path"])
+        filtered = json.loads(subprocess.check_output([cli, 'scan', self.root, '--days', '1', '--json']))
+        self.assertEqual(filtered["resources"], [])
 
     def test_rust(self):
         self.file('app/Cargo.toml')

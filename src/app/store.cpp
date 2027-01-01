@@ -1,5 +1,7 @@
 #include "store.hpp"
 #include <fstream>
+#include <iomanip>
+#include <memory>
 #include <sstream>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -170,25 +172,34 @@ std::int64_t LocalStore::write_receipt(const Finding& f, const Outcome& result, 
     db.run("COMMIT");
     return started ? started : sqlite3_last_insert_rowid(db.db);
 }
-std::string LocalStore::read_history() {
+History LocalStore::read_history() {
     Database db;
-    std::string text;
-    auto append = [](void* ctx, int n, char** values, char**) {
-        auto& s = *static_cast<std::string*>(ctx);
-        for (int i = 0; i < n; ++i)
-            s += display(values[i] ? values[i] : "unknown") + "  ";
-        s += '\n';
-        return 0;
+    History result;
+    auto read = [&](const char* sql, auto append) {
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(db.db, sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw std::runtime_error("Cannot query history");
+        std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw, sqlite3_finalize);
+        int rc;
+        while ((rc = sqlite3_step(raw)) == SQLITE_ROW) {
+            append(sqlite3_column_int64(raw, 0), [raw](int i) {
+                auto value = sqlite3_column_text(raw, i);
+                return value ? std::string(reinterpret_cast<const char*>(value)) : "unknown";
+            });
+        }
+        if (rc != SQLITE_DONE) throw std::runtime_error("Cannot read history");
     };
-    if (sqlite3_exec(db.db,
-                     "SELECT datetime(ts,'unixepoch','localtime'),volume,available,'bytes available' "
-                     "FROM samples ORDER BY ts DESC LIMIT 50;"
-                     "SELECT datetime(ts,'unixepoch','localtime'),kind,path,state,reason FROM receipts "
-                     "ORDER BY rowid DESC LIMIT 50;",
-                     append, &text, nullptr) != SQLITE_OK)
-        throw std::runtime_error("Cannot read history");
+    read("SELECT ts,volume,available FROM samples ORDER BY ts DESC,rowid DESC LIMIT 50",
+         [&](std::time_t time, auto column) {
+             result.samples.push_back({time, std::stoull(column(1)), std::stoull(column(2))});
+         });
+    read("SELECT ts,kind,path,state,reason FROM receipts ORDER BY rowid DESC LIMIT 50",
+         [&](std::time_t time, auto column) {
+             result.receipts.push_back({time, column(1), column(2), column(3), column(4)});
+         });
     db.run("COMMIT");
-    return text.empty() ? "No recorded history" : text;
+    if (result.samples.empty() && result.receipts.empty()) result.message = "No recorded history";
+    return result;
 }
 #else
 void LocalStore::record_snapshot(const Snapshot&) {
@@ -198,8 +209,25 @@ void LocalStore::record_volume(const Volume&) {
 std::int64_t LocalStore::write_receipt(const Finding&, const Outcome&, std::int64_t) {
     throw std::runtime_error("Cleanup requires SQLite history");
 }
-std::string LocalStore::read_history() {
-    return "SQLite history disabled";
+History LocalStore::read_history() {
+    return {{}, {}, "SQLite history disabled"};
 }
 #endif
+std::string History::text() const {
+    std::ostringstream out;
+    auto timestamp = [&](std::time_t time) {
+        std::tm local{};
+        if (localtime_r(&time, &local)) out << std::put_time(&local, "%Y-%m-%d %H:%M:%S") << "  ";
+    };
+    for (const auto& sample : samples) {
+        timestamp(sample.time);
+        out << sample.volume << "  " << sample.available << "  bytes available\n";
+    }
+    for (const auto& r : receipts) {
+        timestamp(r.time);
+        out << display(r.kind) << "  " << display(r.path) << "  " << display(r.state) << "  "
+            << display(r.reason) << '\n';
+    }
+    return out.str() + message;
+}
 } // namespace devsweep

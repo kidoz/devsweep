@@ -15,9 +15,9 @@ int main(int argc, char** argv) {
         window.present();
         return app.run();
     } catch (const std::exception& e) {
-        std::cerr
-            << e.what()
-            << "\nUsage: devsweep-desktop ROOT... [--trust-cargo] [--caches] [--docker] [--temp]\n";
+        std::cerr << e.what()
+                  << "\nUsage: devsweep-desktop ROOT... [--trust-cargo] [--caches] [--docker] [--temp] "
+                     "[--log-json]\n";
         return 2;
     }
 }

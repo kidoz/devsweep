@@ -82,6 +82,9 @@ class Workflows(unittest.TestCase):
         self.root.mkdir()
         self.bin = self.base / "bin"
         self.bin.mkdir()
+        # macOS ASan also resolves its symbolizer through this isolated PATH.
+        if sys.platform == "darwin" and Path("/usr/bin/atos").exists():
+            (self.bin / "atos").symlink_to("/usr/bin/atos")
         self.env = dict(os.environ, HOME=str(self.base), PATH=str(self.bin))
         for key in [
             "DOCKER_HOST",
@@ -144,6 +147,49 @@ class Workflows(unittest.TestCase):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x" * 8192)
         return p
+
+    def test_json_preview_confirmation_and_history(self):
+        file = self.file("go-build/ab/file")
+        args = ("--caches", "--select", self.base / "go-build", "--json")
+        preview = json.loads(self.invoke("preview", self.root, *args))
+        self.assertEqual(preview["revision"], 1)
+        self.assertEqual(preview["items"][0]["path"], str(self.base / "go-build"))
+        self.assertTrue(preview["items"][0]["scope"])
+        rejected = json.loads(self.invoke("clean", self.root, *args, code=2))
+        self.assertIn("Interactive", rejected["message"])
+        self.assertTrue(file.exists())
+        cancelled = self.clean(*args, answer="no", code=1)
+        self.assertTrue(json.loads(cancelled.splitlines()[-1])["cancelled"])
+        self.assertTrue(file.exists())
+        accepted = json.loads(self.clean(*args).splitlines()[-1])
+        self.assertEqual(accepted["outcomes"][0]["state"], "Completed")
+        self.assertFalse(file.exists())
+        self.assertEqual(accepted["after"]["errors"], 0)
+        history = json.loads(self.invoke("history", "--json"))
+        self.assertGreater(history["samples"][0]["available_bytes"], 0)
+        self.assertEqual(history["receipts"][0]["state"], "Completed")
+
+    def test_diagnostics_and_monitor(self):
+        self.file("remote")
+        proc = subprocess.run(
+            [cli, "scan", self.root, "--docker", "--log-json", "--json"],
+            capture_output=True, text=True, env=self.env, check=True,
+        )
+        logs = [json.loads(line) for line in proc.stderr.splitlines()]
+        self.assertTrue(any(event.get("provider") == "Docker" and
+                            event["status"] == "limited" for event in logs))
+        self.assertNotIn(str(self.base), proc.stderr)
+        self.assertNotIn("tcp://", proc.stderr)
+        self.assertIn("Docker", json.loads(proc.stdout)["providers"])
+        with subprocess.Popen([cli, "monitor", self.root, "--json"],
+                              stdout=subprocess.PIPE, env=self.env) as monitor:
+            try:
+                self.assertTrue(select.select([monitor.stdout], [], [], 10)[0])
+                sample = json.loads(monitor.stdout.readline())
+                self.assertEqual(sample["type"], "monitor")
+                self.assertGreater(sample["capacity_bytes"], 0)
+            finally:
+                monitor.terminate()
 
     def test_overlap_pins_history_and_temp(self):
         self.file("project/package.json")

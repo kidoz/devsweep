@@ -1,7 +1,9 @@
 #include "application.hpp"
+#include "report.hpp"
 #include <algorithm>
 #include <atomic>
 #include <csignal>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <thread>
@@ -20,9 +22,7 @@ void render(const Snapshot& s, const Options& options) {
               << "  Type    Path / estimate / age / status\n";
     size_t count = 0;
     for (auto& f : s.rows) {
-        if (options.old_only &&
-            (!f.latest || f.latest > std::time(nullptr) - 86400LL * options.policy.days))
-            continue;
+        if (!matches_age(f, options)) continue;
         ++count;
         std::cout << std::setw(12) << (f.size_known ? size_label(f.allocated) : "unknown")
                   << std::setw(12) << (f.size_known ? size_label(f.logical) : "unknown") << "  "
@@ -46,17 +46,28 @@ void render(const Snapshot& s, const Options& options) {
               << "\nSkipped links: " << s.links_skipped << ", other devices: " << s.mounts_skipped
               << ", errors: " << s.errors << '\n';
     if (s.changes) std::cout << *s.changes << " resources changed since previous scan.\n";
-    for (auto& issue : s.issues)
-        std::cerr << display(issue) << '\n';
+    if (!options.log_json)
+        for (auto& issue : s.issues)
+            std::cerr << display(issue) << '\n';
 }
 } // namespace
 int main(int argc, char** argv) {
+    bool json = false, log = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        json |= arg == "--json";
+        log |= arg == "--log-json";
+    }
     try {
         Application application;
         auto o = application.parse(argc, argv);
+        json = o.json;
+        log = o.log_json;
         auto& session = application.session();
         if (o.command == "history") {
-            std::cout << application.history().read_history() << '\n';
+            auto history = application.history().read_history();
+            if (log) diagnostic("history", "read", history.samples.size());
+            std::cout << (json ? report(history) : history.text()) << '\n';
             return 0;
         }
         std::signal(SIGINT, [](int) { interrupted = true; });
@@ -73,16 +84,27 @@ int main(int argc, char** argv) {
                     e.sample->target = o.request.settings.targets.contains(e.sample->id)
                                            ? o.request.settings.targets.at(e.sample->id)
                                            : 50 * GiB;
-                std::cout << e.message << " " << (e.sample ? summary(*e.sample) : "") << '\n'
-                          << std::flush;
+                if (log) diagnostic("monitor", e.sample ? e.message.c_str() : "error");
+                if (json)
+                    std::cout << report(e) << '\n' << std::flush;
+                else
+                    std::cout << e.message << " " << (e.sample ? summary(*e.sample) : "") << '\n'
+                              << std::flush;
             });
             return 0;
         }
         auto progress = [&](const Event& e) {
-            if (o.progress) std::cerr << e.message << " " << e.entries << '\n';
+            if (o.progress && (log || json))
+                diagnostic("progress", "running", e.entries);
+            else if (o.progress)
+                std::cerr << e.message << " " << e.entries << '\n';
         };
         auto snap = session.scan(o.request, stop, progress);
-        render(snap, o);
+        if (log) diagnose(snap);
+        if (!json)
+            render(snap, o);
+        else if (snap.errors || snap.interrupted || o.command == "scan")
+            std::cout << report(o, snap) << '\n';
         if (snap.errors || snap.interrupted) return 1;
         if (o.command == "scan") return 0;
         std::vector<ResourceId> ids;
@@ -93,19 +115,39 @@ int main(int argc, char** argv) {
             ids.push_back(match->id);
         }
         auto plan = session.preview(snap.generation, ids, o.policy, stop);
-        std::cout << review(plan, snap) << '\n';
+        if (log) diagnostic("preview", "ready", plan.items.size());
+        if (!json)
+            std::cout << review(plan, snap) << '\n';
+        else if (o.command == "preview")
+            std::cout << report(o, snap, &plan) << '\n';
         if (o.command == "preview") return 0;
         if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
             throw std::runtime_error("Interactive terminal required");
         std::string answer, phrase = "CLEAN " + std::to_string(plan.revision);
-        std::cout << "Type " << phrase << " to confirm this plan: " << std::flush;
+        std::ofstream terminal;
+        if (json && (log || !isatty(STDERR_FILENO))) {
+            terminal.open("/dev/tty");
+            if (!terminal) throw std::runtime_error("Interactive terminal required");
+        }
+        auto& prompt = terminal.is_open() ? static_cast<std::ostream&>(terminal)
+                       : json             ? std::cerr
+                                          : std::cout;
+        if (json) prompt << review(plan, snap) << '\n';
+        prompt << "Type " << phrase << " to confirm this plan: " << std::flush;
         if (!std::getline(std::cin, answer) || answer != phrase) {
-            std::cout << "Cancelled\n";
+            if (log) diagnostic("cleanup", "cancelled");
+            if (json)
+                std::cout << report(o, snap, &plan, nullptr, nullptr, true) << '\n';
+            else
+                std::cout << "Cancelled\n";
             return 1;
         }
         bool ok = true;
-        for (auto& out : session.apply(plan.revision, {plan.revision, true}, stop, progress)) {
+        auto receipt = session.apply(plan.revision, {plan.revision, true}, stop, progress);
+        if (log) diagnose(receipt);
+        for (auto& out : receipt) {
             ok &= out.state == "Completed";
+            if (json) continue;
             std::cout << out.state << "  " << display(out.resource.string()) << "  "
                       << display(out.reason);
             if (out.before && out.after)
@@ -113,18 +155,26 @@ int main(int argc, char** argv) {
                           << size_label(*out.after);
             std::cout << '\n';
         }
+        std::optional<Snapshot> after;
         if (!stop.stop_requested()) {
-            auto after = session.scan(o.request, stop, progress);
-            render(after, o);
-            ok &= !after.interrupted && !after.errors;
+            after = session.scan(o.request, stop, progress);
+            if (log) diagnose(*after);
+            if (!json) render(*after, o);
+            ok &= !after->interrupted && !after->errors;
         }
+        if (json) std::cout << report(o, snap, &plan, &receipt, after ? &*after : nullptr) << '\n';
         return ok ? 0 : 1;
     } catch (const std::exception& e) {
-        std::cerr
-            << display(e.what())
-            << "\nUsage: devsweep scan|monitor|preview|clean ROOT... [--select PATH_OR_ID] "
-               "[--caches] [--docker] [--temp] [--trust-cargo] [--days N] [--pin PATH] [--unpin PATH] "
-               "[--target-gib N] [--progress] [--timeout-ms N]\n       devsweep history\n";
+        if (log) diagnostic("command", "error");
+        if (json)
+            std::cout << error_report(e.what()) << '\n';
+        else if (!log)
+            std::cerr << display(e.what())
+                      << "\nUsage: devsweep scan|monitor|preview|clean ROOT... [--select PATH_OR_ID] "
+                         "[--caches] [--docker] [--temp] [--trust-cargo] [--days N] [--pin PATH] "
+                         "[--unpin PATH] "
+                         "[--target-gib N] [--progress] [--timeout-ms N] [--json] [--log-json]\n       "
+                         "devsweep history [--json] [--log-json]\n";
         return 2;
     }
 }
