@@ -57,11 +57,18 @@ Keep new detectors inventory-only until their cleanup scope and revalidation rul
 
 ### Dependency injection
 
-Each entry point owns a `LocalResources` and a `LocalStore`. It passes both to the argument parser and the `Session` constructor. The desktop controller borrows the session and the same store. Keep both dependencies alive until the session and its workers have finished.
+[Application](src/app/application.cpp) is the composition root. The CLI creates one per invocation and the desktop creates one per window. It owns the native adapters, registry, services, store and session. The desktop controller borrows the session and stores. Stop and join its workers before destroying the application.
 
-Implement [Resources](src/app/resources.hpp) to replace discovery, volume sampling, provider actions and verification. Implement [StateStore](src/app/state.hpp) to replace settings, history and the cleanup journal. The monitor can run concurrently with scans and UI requests. The session retains the authoritative plan, checks confirmation and takes the OS cleanup lock.
+| Consumer | Dependencies |
+|---|---|
+| Argument parser | `VolumeSampler` and `SettingsStore` |
+| Session | [Inventory and cleanup services](src/app/resources.hpp), monitoring, [settings, history and journal interfaces](src/app/state.hpp), and a clock for plan expiry |
+| [MonitoringService](src/app/monitoring.cpp) | Volume sampling and history recording. It can run during a scan and has no cleanup interface. |
+| [ProviderRegistry](src/providers/registry.cpp) | [Filesystem](src/providers/filesystem.hpp) and [ProcessRunner](src/providers/process.hpp) adapters |
 
-[The dependency tests](tests/dependencies.cpp) use in-memory implementations and pass a clock function as the third constructor argument to test the five-minute expiry boundary. Run `meson test -C out dependencies --print-errorlogs` with history enabled.
+The registry resolves cache roots before the directory walk to prevent double counting. Optional detectors run after the walk. Add inventory-only providers to the detector table with their opt-in flag and inspection function. A cleanup operation needs an explicit typed binding in [actions.cpp](src/providers/actions.cpp) for preview and execution. The session owns confirmation, revalidates the operation and scope under the OS lock, and requires a journal receipt before execution.
+
+With history enabled, run `meson test -C out providers dependencies --print-errorlogs`. [Provider tests](tests/providers.cpp) exercise real discovery and action dispatch against in-memory files and a simulated tool runner. [Session tests](tests/dependencies.cpp) inject a clock and test expiry, cancellation, journal failures and concurrent monitoring.
 
 ## C++ formatting and analysis
 
