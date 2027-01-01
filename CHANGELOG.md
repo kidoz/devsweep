@@ -1,5 +1,10 @@
 # DevSweep changes
 
+## 0.6.0
+
+- Add a local Lua package catalog, SDK template, dependency checks and installation management.
+- Reload selected scripts in the desktop and show plugin summaries, recommendations and optional execution profiles.
+
 ## 0.5.0
 
 - Add Lua API v2 for named, versioned inventory plugins with typed parameters, classification and scores. Keep API v1 rules compatible.
