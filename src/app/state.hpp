@@ -22,6 +22,7 @@ struct VolumeSample {
 struct HistoryEntry {
     std::time_t time{};
     std::string kind, path, state, reason;
+    SpaceChange space;
 };
 struct History {
     std::vector<VolumeSample> samples;
@@ -40,7 +41,8 @@ class HistoryStore {
                                                              const std::stop_token&) {
         return {};
     }
-    virtual void record_snapshot(const Snapshot&) = 0;
+    // Report whether retained receipts include an uncertain cleanup.
+    virtual bool record_snapshot(const Snapshot&) = 0;
     virtual void record_volume(const Volume&) = 0;
 };
 

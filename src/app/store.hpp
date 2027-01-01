@@ -15,7 +15,7 @@ class LocalStore final : public SettingsStore, public HistoryStore, public Clean
     History read_history() override;
     std::shared_ptr<const Snapshot> cached_inventory(const ScanRequest&,
                                                      const std::stop_token&) override;
-    void record_snapshot(const Snapshot&) override;
+    bool record_snapshot(const Snapshot&) override;
     void record_volume(const Volume&) override;
     std::int64_t write_receipt(const Finding&, const Outcome&, std::int64_t started) override;
 };

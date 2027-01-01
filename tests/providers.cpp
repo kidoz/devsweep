@@ -66,9 +66,9 @@ struct VirtualFiles final : Filesystem {
     DirectoryId identify(const fs::path& root, const fs::path& path) const override {
         return {root, path.lexically_relative(root), 7, 42, 42};
     }
-    Bytes available(const fs::path&) const override { return GiB; }
+    VolumeId sampled_volume = 7;
     Volume sample(const fs::path& path, const Settings&) const override {
-        return {7, path, GiB, 100 * GiB, 50 * GiB};
+        return {sampled_volume, path, GiB, 100 * GiB, 50 * GiB};
     }
     Inventory scan(const fs::path&, const std::stop_token&, const WalkControl&,
                    const std::set<fs::path>& excluded, RuleSet* rules) const override {
@@ -180,6 +180,10 @@ void exercise_providers() {
     require(snap.entries == 1 && snap.rows.size() == 1 && snap.providers.at("Go") == "Available");
     const auto& finding = snap.rows.front();
     auto item = cleanup.prepare(finding, req, {}, {});
+    require(cleanup.available(finding) == GiB);
+    files.sampled_volume = 8;
+    reject([&] { cleanup.available(finding); });
+    files.sampled_volume = 7;
     auto altered = item;
     altered.operation = ClearGoModuleCache{};
     reject([&] { cleanup.execute(altered, {}, req.timeout); });

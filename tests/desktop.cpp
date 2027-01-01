@@ -196,7 +196,8 @@ return {api_version=2,id="demo",name="Demo",version=")"
             require(!find<nk::Button>(window.child(), "Performance")->is_sensitive());
             click("All resources");
             require(table->ensure_accessible().name() == "Storage resources");
-            require(find<nk::TextArea>(window.child())->text().find("go-build") == std::string::npos);
+            require(find<nk::TextArea>(window.child(), "Resource details")->text().find("go-build") ==
+                    std::string::npos);
             require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
             auto* search = find<nk::TextField>(window.child());
             require(search && search->ensure_accessible().name() == "Filter resources");
@@ -239,9 +240,14 @@ return {api_version=2,id="demo",name="Demo",version=")"
             for (const auto& point : chart->points())
                 require(point.value < 1000000000000000.0 / GiB);
             require(bool(window.inspector().capture_debug_screenshot()));
-            require(find<nk::TextArea>(window.child())->text().find("Completed") != std::string::npos);
+            auto* receipts = find<nk::TextArea>(window.child(), "Cleanup receipts");
+            require(receipts && receipts->is_visible() && receipts->cursor_position() == 0);
+            auto* samples = find<nk::TextArea>(window.child(), "Volume samples");
+            require(samples && samples->text().find("available") != std::string::npos);
+            for (auto label : {"Completed", "Estimated", "Available", "Observed change", "go-build"})
+                require(receipts->text().find(label) != std::string::npos);
             click("All resources");
-            require(table->is_visible() && !chart->is_visible());
+            require(table->is_visible() && !chart->is_visible() && !receipts->is_visible());
             fs::create_directories(root / "project/new/__pycache__");
             std::ofstream(root / "project/new/a.py") << "pass";
             std::ofstream(root / "project/new/__pycache__/a.pyc") << "fixture";
@@ -263,8 +269,9 @@ return {api_version=2,id="demo",name="Demo",version=")"
                 require(table->model()->row_count() == 1);
                 table->selection_model()->select(0);
                 require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
-                require(find<nk::TextArea>(window.child())->text().find("Lua: Site") !=
-                        std::string::npos);
+                require(
+                    find<nk::TextArea>(window.child(), "Resource details")->text().find("Lua: Site") !=
+                    std::string::npos);
                 click("Rules");
                 ++stage;
                 return;
@@ -313,15 +320,17 @@ return {api_version=2,id="demo",name="Demo",version=")"
             if (stage == 7) {
                 require(table->model()->row_count() == 1);
                 table->selection_model()->select(0);
-                require(find<nk::TextArea>(window.child())->text().find("Score 83/100") !=
-                        std::string::npos);
+                require(find<nk::TextArea>(window.child(), "Resource details")
+                            ->text()
+                            .find("Score 83/100") != std::string::npos);
                 require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
                 require(application.settings().load_settings().disabled_rules ==
                         std::set<fs::path>{"extra.lua"});
                 const auto& run = session.snapshot().plugins.at("site");
                 require(run.advice.summary == "1 site outputs" && run.calls > 0 && run.peak_bytes > 0);
-                require(find<nk::TextArea>(window.child())->text().find(run.advice.summary) !=
-                        std::string::npos);
+                require(find<nk::TextArea>(window.child(), "Resource details")
+                            ->text()
+                            .find(run.advice.summary) != std::string::npos);
                 previous = session.snapshot().generation;
                 std::ifstream input(plugin);
                 std::ostringstream stream;

@@ -21,10 +21,11 @@ struct TimedHistory final : HistoryStore {
     double write_ms{};
     History read_history() override { return store.read_history(); }
     void record_volume(const Volume& v) override { store.record_volume(v); }
-    void record_snapshot(const Snapshot& snapshot) override {
+    bool record_snapshot(const Snapshot& snapshot) override {
         auto start = Clock::now();
-        store.record_snapshot(snapshot);
+        bool uncertain = store.record_snapshot(snapshot);
         write_ms = elapsed(start);
+        return uncertain;
     }
 };
 struct Fixture {

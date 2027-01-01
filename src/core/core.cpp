@@ -1,6 +1,7 @@
 #include "core.hpp"
 #include <algorithm>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 namespace devsweep {
 std::string size_label(Bytes bytes) {
@@ -14,6 +15,27 @@ std::string size_label(Bytes bytes) {
     std::ostringstream out;
     out << std::fixed << std::setprecision(unit ? 1 : 0) << size << ' ' << units[unit];
     return out.str();
+}
+
+std::optional<std::int64_t> SpaceChange::delta() const {
+    if (!before || !after) return {};
+    auto distance = *after >= *before ? *after - *before : *before - *after;
+    if (distance > Bytes(std::numeric_limits<std::int64_t>::max())) return {};
+    auto value = static_cast<std::int64_t>(distance);
+    return *after >= *before ? value : -value;
+}
+std::string SpaceChange::text(std::string_view separator) const {
+    auto label = [](auto bytes) { return bytes ? size_label(*bytes) : "unknown"; };
+    std::string result = "Estimated " + label(estimated);
+    result.append(separator).append("Available " + label(before) + " → " + label(after));
+    result.append(separator).append("Observed change ");
+    auto change = delta();
+    if (!change) return result + "unknown";
+    return result +
+           (*change < 0   ? "-"
+            : *change > 0 ? "+"
+                          : "") +
+           size_label(Bytes(*change < 0 ? -*change : *change));
 }
 
 std::string display(std::string_view text) {

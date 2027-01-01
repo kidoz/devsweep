@@ -60,6 +60,11 @@ void test_shared_links() {
 
 int main() {
     try {
+        require(SpaceChange{{}, 20, 10}.delta() == -10);
+        require(SpaceChange{{}, 0, 0}.delta() == 0);
+        require(SpaceChange{{}, 0, 10}.delta() == 10);
+        require(!SpaceChange{{}, 0, {}}.delta());
+        require(!SpaceChange{{}, 0, UINT64_MAX}.delta());
         test_alerts();
         test_ranking();
         test_shared_links();

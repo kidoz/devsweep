@@ -13,7 +13,6 @@ class Filesystem {
     virtual fs::path canonical(const fs::path&) const = 0;
     virtual fs::file_status status(const fs::path&, bool follow = true) const = 0;
     virtual DirectoryId identify(const fs::path& root, const fs::path& path) const = 0;
-    virtual Bytes available(const fs::path&) const = 0;
     virtual Volume sample(const fs::path&, const Settings& = {}) const = 0;
     virtual Inventory scan(const fs::path&, const std::stop_token&, const WalkControl&,
                            const std::set<fs::path>& excluded, RuleSet*) const = 0;
@@ -37,7 +36,6 @@ class NativeFilesystem final : public Filesystem {
     fs::path canonical(const fs::path&) const override;
     fs::file_status status(const fs::path&, bool follow) const override;
     DirectoryId identify(const fs::path&, const fs::path&) const override;
-    Bytes available(const fs::path&) const override;
     Volume sample(const fs::path&, const Settings&) const override;
     Inventory scan(const fs::path&, const std::stop_token&, const WalkControl&,
                    const std::set<fs::path>&, RuleSet*) const override;

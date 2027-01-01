@@ -50,9 +50,6 @@ fs::file_status NativeFilesystem::status(const fs::path& path, bool follow) cons
 DirectoryId NativeFilesystem::identify(const fs::path& root, const fs::path& path) const {
     return devsweep::identify(root, path);
 }
-Bytes NativeFilesystem::available(const fs::path& path) const {
-    return fs::space(path).available;
-}
 Volume NativeFilesystem::sample(const fs::path& path, const Settings& settings) const {
     return devsweep::sample(path, settings);
 }

@@ -1,3 +1,4 @@
+#include "cleanup_fixture.hpp"
 #include "monitoring.hpp"
 #include "options.hpp"
 #include "report.hpp"
@@ -27,6 +28,7 @@ struct MemoryStore final : SettingsStore, HistoryStore, CleanupJournal {
     bool refuse_start{};
     bool missing_receipt{};
     bool refuse_finish{};
+    std::function<void()> on_start;
 
     Settings load_settings() override { return settings; }
     void save_settings(SettingsChange update) override {
@@ -34,13 +36,17 @@ struct MemoryStore final : SettingsStore, HistoryStore, CleanupJournal {
         settings = update.next;
     }
     History read_history() override { return {{}, {}, "Test history"}; }
-    void record_snapshot(const Snapshot& snapshot) override { recorded = snapshot.generation; }
+    bool record_snapshot(const Snapshot& snapshot) override {
+        recorded = snapshot.generation;
+        return false;
+    }
     void record_volume(const Volume& volume) override { sampled = volume.id; }
     std::int64_t write_receipt(const Finding&, const Outcome& out, std::int64_t started) override {
         if (refuse_finish && started) throw std::runtime_error("Final write failed");
         if (refuse_start && out.state == "Started") throw std::runtime_error("Journal offline");
         if (missing_receipt && out.state == "Started") return 0;
         if (started) require(started == 42 && !receipts.empty() && receipts.back() == "Started");
+        if (on_start && out.state == "Started") on_start();
         receipts.push_back(out.state);
         return 42;
     }
@@ -159,6 +165,7 @@ void test_diagnostics() {
 }
 
 void test_cleanup() {
+    CleanupFixture fixture;
     FakeResources resources;
     MemoryStore store;
     std::chrono::steady_clock::time_point now{};
@@ -217,12 +224,23 @@ void test_cleanup() {
     require(!resources.executed && !resources.verified);
 
     store.missing_receipt = false;
+    store.on_start = [&] { now += 5min; };
+    require(apply(preview()).reason == "Expired or changed scope");
+    store.on_start = [&] { store.settings.pins.insert("/virtual"); };
+    require(apply(preview()).reason == "Settings or pins changed");
+    store.settings.pins.clear();
+    store.on_start = [&] { resources.redirected = true; };
+    require(apply(preview()).state == "Rejected");
+    resources.redirected = false;
+    store.on_start = {};
+    require(!resources.executed && !resources.verified);
     store.receipts.clear();
     id = preview();
     auto prepared = resources.prepared;
     now += 5min - 1ms;
     auto outcome = apply(id);
-    require(outcome.state == "Completed" && outcome.before == GiB && outcome.after == 2 * GiB);
+    require(outcome.state == "Completed" && outcome.space.before == GiB &&
+            outcome.space.after == 2 * GiB);
     require(resources.prepared == prepared + 1 && resources.executed == 1 && resources.verified == 1);
     require(store.receipts == std::vector<std::string>{"Started", "Completed"});
 

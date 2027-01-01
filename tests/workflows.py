@@ -4,15 +4,21 @@ import os
 import pty
 import select
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 cli = Path(sys.argv.pop(1)).absolute()
+previous = None
+if sys.argv[1:2] == ["--previous-cli"]:
+    sys.argv.pop(1)
+    previous = Path(sys.argv.pop(1)).resolve(strict=True)
 image = "sha256:" + "a" * 64
 fake = r"""
 import json, os, sys, time
@@ -33,6 +39,11 @@ elif tool=="go":
         print(json.dumps({"GOCACHE":str(build),"GOMODCACHE":str(base/"mod")}))
     elif args==["clean","-cache"]:
         (base/"go-build/ab/file").unlink()
+        if (base/"pause").exists():
+            (base/"executing").touch()
+            for _ in range(500):
+                if not (base/"pause").exists(): break
+                time.sleep(0.02)
         if (base/"fail").exists(): sys.exit(1)
     elif args==["clean","-modcache"]:
         (base/"mod/file").unlink()
@@ -112,11 +123,19 @@ class Workflows(unittest.TestCase):
         self.assertEqual(proc.returncode, code, text)
         return text
 
-    def clean(self, *args, change=lambda: None, answer="CLEAN 1", code=0):
+    def clean(
+        self,
+        *args,
+        change=lambda: None,
+        answer="CLEAN 1",
+        code=0,
+        confirmed=None,
+        executable=cli,
+    ):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         proc = subprocess.Popen(
-            [cli, "clean", self.root, *args],
+            [executable, "clean", self.root, *args],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -138,6 +157,8 @@ class Workflows(unittest.TestCase):
                 change()
                 os.write(master, (answer + "\n").encode())
                 sent = True
+                if confirmed:
+                    confirmed(proc)
         text = buf.decode()
         self.assertTrue(sent, text)
         self.assertEqual(proc.wait(timeout=5), code, text)
@@ -168,22 +189,198 @@ class Workflows(unittest.TestCase):
         self.assertEqual(accepted["after"]["errors"], 0)
         history = json.loads(self.invoke("history", "--json"))
         self.assertGreater(history["samples"][0]["available_bytes"], 0)
-        self.assertEqual(history["receipts"][0]["state"], "Completed")
+        receipt = history["receipts"][0]
+        self.assertEqual(receipt["state"], "Completed")
+        self.assertEqual(
+            receipt["estimated_bytes"], accepted["estimates"][0]["estimated_bytes"]
+        )
+        self.assertEqual(
+            receipt["available_delta_bytes"],
+            receipt["after_bytes"] - receipt["before_bytes"],
+        )
+        for field in (
+            "before_bytes",
+            "after_bytes",
+            "estimated_bytes",
+            "available_delta_bytes",
+        ):
+            self.assertEqual(receipt[field], accepted["outcomes"][0][field])
+
+    def test_interrupted_cleanup_is_never_replayed(self):
+        target = self.file("go-build/ab/file")
+        pause = self.file("pause")
+
+        def crash(proc):
+            try:
+                deadline = time.monotonic() + 10
+                while not (self.base / "executing").exists():
+                    self.assertIsNone(proc.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                self.assertFalse(target.exists())
+                live = json.loads(self.invoke("history", "--json"))["receipts"]
+                self.assertEqual([r["state"] for r in live], ["Started"])
+                proc.kill()
+                proc.wait(timeout=5)
+            finally:
+                pause.unlink()
+
+        self.clean(
+            "--caches",
+            "--select",
+            self.base / "go-build",
+            confirmed=crash,
+            code=-signal.SIGKILL,
+        )
+        # Reuse of the same path supplies no evidence about the previous run.
+        target.write_text("new build")
+        calls = (self.base / "calls").read_text()
+        scan = json.loads(self.invoke("scan", self.root, "--json"))
+        self.assertTrue(any("Uncertain cleanup" in issue for issue in scan["issues"]))
+        receipts = json.loads(self.invoke("history", "--json"))["receipts"]
+        self.assertEqual(len(receipts), 1)
+        receipt = receipts[0]
+        self.assertEqual(receipt["state"], "Uncertain")
+        self.assertGreater(receipt["before_bytes"], 0)
+        self.assertIsNotNone(receipt["estimated_bytes"])
+        self.assertIsNone(receipt["after_bytes"])
+        self.assertIsNone(receipt["available_delta_bytes"])
+        self.assertEqual(
+            receipts, json.loads(self.invoke("history", "--json"))["receipts"]
+        )
+        self.assertEqual(target.read_text(), "new build")
+        self.assertEqual(calls, (self.base / "calls").read_text())
+        self.assertEqual(calls.count("go clean -cache"), 1)
+
+    if previous:
+
+        def test_receipt_upgrade_and_readback(self):
+            args = ("--caches", "--select", self.base / "go-build")
+            self.file("go-build/ab/file")
+            self.clean(*args, executable=previous)
+            path = self.base / ".devsweep/history.db"
+            with sqlite3.connect(path) as db:
+                self.assertIsNone(
+                    db.execute(
+                        "SELECT name FROM sqlite_master WHERE name='receipt_estimates'"
+                    ).fetchone()
+                )
+                db.execute(
+                    "INSERT INTO receipts VALUES(strftime('%s','now'), 'unfinished', 'cache', 'Started', 'unknown', 123, '')"
+                )
+            pending, original = json.loads(self.invoke("history", "--json"))["receipts"]
+            self.assertEqual(pending["state"], "Uncertain")
+            self.assertEqual(pending["before_bytes"], 123)
+            self.assertEqual(original["state"], "Completed")
+            self.assertIsNone(original["estimated_bytes"])
+            self.file("go-build/ab/file")
+            self.clean(*args)
+            self.file("go-build/ab/file")
+            self.clean(*args, executable=previous)
+            old_report = json.loads(
+                subprocess.check_output(
+                    [previous, "history", "--json"], env=self.env, timeout=15
+                )
+            )
+            self.assertEqual(
+                [row["state"] for row in old_report["receipts"]],
+                ["Completed", "Completed", "Uncertain", "Completed"],
+            )
+            legacy, new, *rest = json.loads(self.invoke("history", "--json"))[
+                "receipts"
+            ]
+            self.assertEqual(rest, [pending, original])
+            self.assertIsNone(legacy["estimated_bytes"])
+            self.assertIsNotNone(new["estimated_bytes"])
+            with sqlite3.connect(path) as db:
+                self.assertEqual(
+                    db.execute("PRAGMA integrity_check").fetchone(), ("ok",)
+                )
+
+    def test_legacy_history_and_retention(self):
+        self.invoke("history")
+        path = self.base / ".devsweep/history.db"
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "INSERT INTO receipts VALUES(strftime('%s','now'), 'old', 'cache', 'Completed', 'ok', 1024, 512)"
+            )
+            db.execute(
+                "INSERT INTO receipts VALUES(strftime('%s','now'), 'pending', 'cache', 'Started', 'unknown', '', '')"
+            )
+        unknown, old = json.loads(self.invoke("history", "--json"))["receipts"]
+        self.assertEqual(unknown["state"], "Uncertain")
+        self.assertIsNone(unknown["before_bytes"])
+        self.assertEqual(old["available_delta_bytes"], -512)
+        self.assertIsNone(old["estimated_bytes"])
+        self.assertIn("Observed change -512 B", self.invoke("history"))
+        # A scan warning must always lead to a visible receipt, even after a long batch.
+        with sqlite3.connect(path) as db:
+            db.executemany(
+                "INSERT INTO receipts VALUES(strftime('%s','now'), ?, 'cache', 'Skipped', '', '', '')",
+                [(str(i),) for i in range(55)],
+            )
+        recent = json.loads(self.invoke("history", "--json"))["receipts"]
+        self.assertEqual(len(recent), 51)
+        self.assertEqual(recent[-1], unknown)
+        self.file("go-build/ab/file")
+        self.clean("--caches", "--select", self.base / "go-build")
+        with sqlite3.connect(path) as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM receipt_estimates").fetchone(), (1,)
+            )
+            db.execute("UPDATE receipts SET ts=1")
+        self.assertEqual(json.loads(self.invoke("history", "--json"))["receipts"], [])
+        with sqlite3.connect(path) as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM receipt_estimates").fetchone(), (0,)
+            )
+
+    def test_failed_final_commit(self):
+        target = self.file("go-build/ab/file")
+        second = self.file("mod/file")
+        self.invoke("history")
+        with sqlite3.connect(self.base / ".devsweep/history.db") as db:
+            db.execute(
+                "CREATE TRIGGER fail_finish BEFORE UPDATE ON receipts WHEN NEW.state='Completed' "
+                "BEGIN SELECT RAISE(ABORT, 'fixture'); END"
+            )
+        result = self.clean(
+            "--caches",
+            "--select",
+            self.base / "go-build",
+            "--select",
+            self.base / "mod",
+            code=1,
+        )
+        self.assertIn("journal unavailable", result)
+        self.assertFalse(target.exists())
+        self.assertTrue(second.exists())
+        receipts = json.loads(self.invoke("history", "--json"))["receipts"]
+        self.assertEqual([r["state"] for r in receipts], ["Skipped", "Uncertain"])
+        self.assertIsNone(receipts[1]["available_delta_bytes"])
 
     def test_diagnostics_and_monitor(self):
         self.file("remote")
         proc = subprocess.run(
             [cli, "scan", self.root, "--docker", "--log-json", "--json"],
-            capture_output=True, text=True, env=self.env, check=True,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
         )
         logs = [json.loads(line) for line in proc.stderr.splitlines()]
-        self.assertTrue(any(event.get("provider") == "Docker" and
-                            event["status"] == "limited" for event in logs))
+        self.assertTrue(
+            any(
+                event.get("provider") == "Docker" and event["status"] == "limited"
+                for event in logs
+            )
+        )
         self.assertNotIn(str(self.base), proc.stderr)
         self.assertNotIn("tcp://", proc.stderr)
         self.assertIn("Docker", json.loads(proc.stdout)["providers"])
-        with subprocess.Popen([cli, "monitor", self.root, "--json"],
-                              stdout=subprocess.PIPE, env=self.env) as monitor:
+        with subprocess.Popen(
+            [cli, "monitor", self.root, "--json"], stdout=subprocess.PIPE, env=self.env
+        ) as monitor:
             try:
                 self.assertTrue(select.select([monitor.stdout], [], [], 10)[0])
                 sample = json.loads(monitor.stdout.readline())
@@ -466,7 +663,11 @@ path = f"/tmp/devsweep-fixture-{os.geteuid()}.lock"
 flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
 with os.fdopen(os.open(path, flags, 0o600), "r+") as fixture:
     info = os.fstat(fixture.fileno())
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+    ):
         raise RuntimeError("Invalid fixture lock")
     fcntl.flock(fixture, fcntl.LOCK_EX)
     unittest.main(verbosity=2)

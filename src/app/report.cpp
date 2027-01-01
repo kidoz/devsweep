@@ -17,6 +17,13 @@ void put(Object obj, const char* key, const std::string& value) {
 void number(Object obj, const char* key, std::optional<Bytes> value) {
     put(obj, key, value ? json_object_new_uint64(*value) : nullptr);
 }
+void space_change(Object row, const SpaceChange& space) {
+    number(row, "estimated_bytes", space.estimated);
+    number(row, "before_bytes", space.before);
+    number(row, "after_bytes", space.after);
+    auto change = space.delta();
+    put(row, "available_delta_bytes", change ? json_object_new_int64(*change) : nullptr);
+}
 void flag(Object obj, const char* key, bool value) {
     put(obj, key, json_object_new_boolean(value));
 }
@@ -295,6 +302,7 @@ std::string report(const History& history) {
         put(row, "path", r.path);
         put(row, "state", r.state);
         put(row, "reason", r.reason);
+        space_change(row, r.space);
     }
     return encode(doc);
 }
@@ -330,8 +338,7 @@ std::string report(const Options& o, const Snapshot& s, const Plan* plan, const 
             put(row, "state", out.state);
             put(row, "reason", out.reason);
             number(row, "time", out.time);
-            number(row, "before_bytes", out.before);
-            number(row, "after_bytes", out.after);
+            space_change(row, out.space);
         }
     }
     if (after) {

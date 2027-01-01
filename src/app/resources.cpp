@@ -14,7 +14,10 @@ void LocalCleanup::execute(const PlanItem& item, const std::stop_token& stop,
     providers.execute(item, stop, timeout);
 }
 Bytes LocalCleanup::available(const Finding& f) {
-    return providers.files().available(f.path.parent_path());
+    const auto& files = providers.files();
+    auto volume = files.sample(files.exists(f.path) ? f.path : f.path.parent_path());
+    if (volume.id != f.volume()) throw std::runtime_error("Resource volume changed");
+    return volume.available;
 }
 Verification LocalCleanup::verify(const Finding& f, std::chrono::milliseconds timeout) {
     // Even cancelled operations may have changed the resource. Observe with a fresh token.

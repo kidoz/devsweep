@@ -203,7 +203,7 @@ class Statement {
             throw std::runtime_error("History unavailable");
         statement.reset(raw);
     }
-    void run(std::initializer_list<std::string> values) {
+    bool run(std::initializer_list<std::string> values) {
         // Release borrowed strings before the initializer list expires, also on failure.
         struct Clear {
             sqlite3_stmt* value;
@@ -216,6 +216,7 @@ class Statement {
         int rc = sqlite3_step(statement.get());
         if (sqlite3_reset(statement.get()) != SQLITE_OK || (rc != SQLITE_DONE && rc != SQLITE_ROW))
             throw std::runtime_error("History write failed");
+        return rc == SQLITE_ROW;
     }
 };
 // Shared-memory WAL files require local storage. Leave other mounts
@@ -269,6 +270,14 @@ struct Database {
             run("CREATE TABLE IF NOT EXISTS samples(ts INTEGER,volume TEXT,available INTEGER)");
             run("CREATE TABLE IF NOT EXISTS receipts(ts INTEGER,path TEXT,kind TEXT,state TEXT,reason "
                 "TEXT,before INTEGER,after INTEGER)");
+            // Older clients insert seven positional values into receipts. Keep that contract
+            // and prune estimates even when an older client performs retention.
+            run("CREATE TABLE IF NOT EXISTS receipt_estimates(receipt INTEGER PRIMARY KEY, "
+                "path TEXT, kind TEXT, estimated TEXT)");
+            run("CREATE TRIGGER IF NOT EXISTS forget_estimate AFTER DELETE ON receipts BEGIN "
+                "DELETE FROM receipt_estimates WHERE receipt=OLD.rowid; END");
+            run("CREATE INDEX IF NOT EXISTS pending_cleanup ON receipts(state) "
+                "WHERE state IN ('Started','Uncertain')");
             run("CREATE TABLE IF NOT EXISTS inventory_cache(root TEXT PRIMARY KEY, device TEXT, "
                 "inode TEXT, scan INTEGER)");
             run("CREATE INDEX IF NOT EXISTS findings_scan ON findings(scan)");
@@ -311,6 +320,24 @@ struct Database {
                          "DELETE FROM samples WHERE ts<strftime('%s','now','-30 days')",
                          "DELETE FROM receipts WHERE ts<strftime('%s','now','-30 days')"})
             run(sql);
+    }
+    bool reconcile() {
+        // BEGIN IMMEDIATE excludes new journal writes until this transaction commits.
+        // Never wait on a cleaner that may itself be waiting for this database.
+        if (!Statement(db, "SELECT 1 FROM receipts WHERE state IN ('Started','Uncertain') LIMIT 1")
+                 .run({}))
+            return false;
+        if (Statement(db, "SELECT 1 FROM receipts WHERE state='Started' LIMIT 1").run({})) {
+            std::optional<CleanupLock> lock;
+            try {
+                lock.emplace();
+            } catch (const std::runtime_error&) {
+                return Statement(db, "SELECT 1 FROM receipts WHERE state='Uncertain' LIMIT 1").run({});
+            }
+            run("UPDATE receipts SET state='Uncertain', reason='No final receipt. Check the target "
+                "and running tools before a new review.' WHERE state='Started'");
+        }
+        return true;
     }
     void sample(const Volume& v) {
         run("INSERT INTO samples VALUES(strftime('%s','now'),?,?)",
@@ -393,7 +420,7 @@ void save_leaves(Database& db, const Snapshot& s, const std::string& root, const
 }
 #endif
 
-void insert_snapshot(Database& db, const Snapshot& s) {
+bool insert_snapshot(Database& db, const Snapshot& s) {
     db.run("INSERT INTO scans(ts,errors) VALUES(?,?)",
            {std::to_string(s.finished), std::to_string(s.errors)});
     auto id = std::to_string(sqlite3_last_insert_rowid(db.db));
@@ -456,14 +483,15 @@ void insert_snapshot(Database& db, const Snapshot& s) {
                    "ORDER BY rowid DESC LIMIT -1 OFFSET 4096)");
         }
     }
+    bool uncertain = db.reconcile();
     db.run("COMMIT");
+    return uncertain;
 }
 } // namespace
-void LocalStore::record_snapshot(const Snapshot& s) {
+bool LocalStore::record_snapshot(const Snapshot& s) {
     if (s.summaries.empty()) {
         Database db;
-        insert_snapshot(db, s);
-        return;
+        return insert_snapshot(db, s);
     }
     // Keep only the refresh writer warm. Receipts open the current path
     // independently and never share an outstanding scan transaction.
@@ -475,7 +503,7 @@ void LocalStore::record_snapshot(const Snapshot& s) {
             writer.reset();
             writer = std::make_shared<SnapshotWriter>();
         }
-        insert_snapshot(*writer, s);
+        return insert_snapshot(*writer, s);
     } catch (...) {
         writer.reset(); // Closing rolls back an unfinished transaction.
         throw;
@@ -488,22 +516,33 @@ void LocalStore::record_volume(const Volume& v) {
 }
 std::int64_t LocalStore::write_receipt(const Finding& f, const Outcome& result, std::int64_t started) {
     Database db;
+    auto id = started;
     if (started) {
-        db.run("UPDATE receipts SET ts=?,state=?,reason=?,after=? WHERE rowid=? AND state='Started'",
+        db.run("UPDATE receipts SET ts=?,state=?,reason=?,after=? WHERE rowid=? AND state='Started' "
+               "AND path=? AND kind=?",
                {std::to_string(result.time), result.state, result.reason,
-                result.after ? std::to_string(*result.after) : "", std::to_string(started)});
+                result.space.after ? std::to_string(*result.space.after) : "", std::to_string(started),
+                f.path.string(), f.kind});
         if (sqlite3_changes(db.db) != 1) throw std::runtime_error("Receipt unavailable");
-    } else
+    } else {
         db.run("INSERT INTO receipts VALUES(?,?,?,?,?,?,?)",
                {std::to_string(result.time), f.path.string(), f.kind, result.state, result.reason,
-                result.before ? std::to_string(*result.before) : "",
-                result.after ? std::to_string(*result.after) : ""});
+                result.space.before ? std::to_string(*result.space.before) : "",
+                result.space.after ? std::to_string(*result.space.after) : ""});
+        if (sqlite3_changes(db.db) != 1) throw std::runtime_error("Receipt unavailable");
+        id = sqlite3_last_insert_rowid(db.db);
+        if (result.space.estimated)
+            db.run(
+                "INSERT INTO receipt_estimates VALUES(?,?,?,?)",
+                {std::to_string(id), f.path.string(), f.kind, std::to_string(*result.space.estimated)});
+    }
     db.run("COMMIT");
-    return started ? started : sqlite3_last_insert_rowid(db.db);
+    return id;
 }
 History LocalStore::read_history() {
     Database db;
     History result;
+    db.reconcile();
     auto read = [&](const char* sql, auto append) {
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db.db, sql, -1, &raw, nullptr) != SQLITE_OK)
@@ -522,16 +561,34 @@ History LocalStore::read_history() {
          [&](std::time_t time, auto column) {
              result.samples.push_back({time, std::stoull(column(1)), std::stoull(column(2))});
          });
-    read("SELECT ts,kind,path,state,reason FROM receipts ORDER BY rowid DESC LIMIT 50",
+    auto bytes = [](const std::string& value) -> std::optional<Bytes> {
+        Bytes amount{};
+        auto end = value.data() + value.size();
+        auto [p, ec] = std::from_chars(value.data(), end, amount);
+        if (ec != std::errc{} || p != end) return {};
+        return amount;
+    };
+    read("SELECT r.ts,r.kind,r.path,r.state,r.reason,e.estimated,r.before,r.after FROM receipts r "
+         "LEFT JOIN receipt_estimates e ON e.receipt=r.rowid AND e.path=r.path AND e.kind=r.kind "
+         "WHERE r.rowid IN (SELECT rowid FROM receipts ORDER BY rowid DESC LIMIT 50 "
+         ") OR r.rowid IN (SELECT rowid FROM receipts WHERE state='Uncertain' ORDER BY rowid DESC LIMIT "
+         "50) "
+         "ORDER BY r.rowid DESC",
          [&](std::time_t time, auto column) {
-             result.receipts.push_back({time, column(1), column(2), column(3), column(4)});
+             result.receipts.push_back({time,
+                                        column(1),
+                                        column(2),
+                                        column(3),
+                                        column(4),
+                                        {bytes(column(5)), bytes(column(6)), bytes(column(7))}});
          });
     db.run("COMMIT");
     if (result.samples.empty() && result.receipts.empty()) result.message = "No recorded history";
     return result;
 }
 #else
-void LocalStore::record_snapshot(const Snapshot&) {
+bool LocalStore::record_snapshot(const Snapshot&) {
+    return false;
 }
 void LocalStore::record_volume(const Volume&) {
 }
@@ -697,14 +754,18 @@ std::string History::text() const {
         std::tm local{};
         if (localtime_r(&time, &local)) out << std::put_time(&local, "%Y-%m-%d %H:%M:%S") << "  ";
     };
+    if (!receipts.empty()) out << "Cleanup receipts • volume changes include other activity\n\n";
+    for (const auto& r : receipts) {
+        timestamp(r.time);
+        out << display(r.state) << "  " << display(r.kind) << '\n'
+            << display(r.path) << '\n'
+            << display(r.reason) << '\n'
+            << r.space.text() << "\n\n";
+    }
+    if (!samples.empty()) out << "Volume samples\n";
     for (const auto& sample : samples) {
         timestamp(sample.time);
         out << sample.volume << "  " << sample.available << "  bytes available\n";
-    }
-    for (const auto& r : receipts) {
-        timestamp(r.time);
-        out << display(r.kind) << "  " << display(r.path) << "  " << display(r.state) << "  "
-            << display(r.reason) << '\n';
     }
     return out.str() + message;
 }

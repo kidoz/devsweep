@@ -32,7 +32,6 @@ PlanItem prepare_image(const Finding& f, const ScanRequest&, const Tools& tools)
     throw std::runtime_error("Engine, tags or references changed");
 }
 PlanItem prepare_cache(const Finding& f, const ScanRequest& request, const Tools& tools) {
-    auto measured = remeasure(f, tools);
     const auto& cache = std::get<ToolCache>(f.id);
     if (tools.files.installation(cache.executable) != cache.installation ||
         tools.runner.executable(cache.executable.filename().string()) != cache.executable)
@@ -40,12 +39,15 @@ PlanItem prepare_cache(const Finding& f, const ScanRequest& request, const Tools
     Snapshot fresh;
     for (const auto& row : caches(fresh, tools, request.roots, &cache)) {
         if (row.id != f.id || row.unsafe || !row.action || row.action != f.action) continue;
-        measured.id = row.id;
-        compare(f, measured);
         auto version =
             tools.run(cache.executable, {cache.executable.filename() == "go" ? "version" : "--version"});
         if (f.kind == "npm" && !version.starts_with("11."))
             throw std::runtime_error("Unverified npm cache scope");
+        auto measured = remeasure(f, tools);
+        if (tools.files.identify(f.path, f.path) != cache.directory)
+            throw std::runtime_error("Cache directory changed");
+        measured.id = row.id;
+        compare(f, measured);
         return {f,
                 *row.action,
                 cache.executable,

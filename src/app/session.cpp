@@ -78,7 +78,10 @@ std::shared_ptr<const Snapshot> Session::scan_shared(ScanRequest req, const std:
             result.changes = changed_resources(*current, result);
         try {
             auto write = Clock::now();
-            services.history.record_snapshot(result);
+            result.uncertain_cleanup = services.history.record_snapshot(result);
+            if (result.uncertain_cleanup)
+                result.issues.emplace_back(
+                    "Uncertain cleanup outcome. Review history before cleaning again.");
             result.stats.history_ms =
                 std::chrono::duration<double, std::milli>(Clock::now() - write).count();
         } catch (const std::exception& e) {
@@ -137,8 +140,8 @@ Receipt Session::apply(PlanId id, Confirmation confirmation, const std::stop_tok
     bool halt = false;
     for (auto& item : plan.items) {
         auto& f = item.finding;
-        Outcome out{f.id,  "Skipped", "Cancelled or preceding failure", {}, {}, std::time(nullptr),
-                    f.path};
+        Outcome out{f.id, "Skipped", "Cancelled or preceding failure", {}, std::time(nullptr), f.path};
+        if (f.category != Category::Docker && f.size_known) out.space.estimated = f.recovery;
         bool started = false;
         std::int64_t record = 0;
         try {
@@ -154,6 +157,14 @@ Receipt Session::apply(PlanId id, Confirmation confirmation, const std::stop_tok
             if (sink) sink({generation, "Revalidating " + display(f.path.string())});
             if (request.settings != services.settings.load_settings())
                 throw std::runtime_error("Settings or pins changed");
+            if (now() >= item.expiry) throw std::runtime_error("Expired or changed scope");
+            if (f.category != Category::Docker) out.space.before = services.cleanup.available(f);
+            out.state = "Started";
+            out.reason = "Completion unknown";
+            record = services.journal.write_receipt(f, out);
+            if (!record) throw std::runtime_error("Missing cleanup receipt");
+            if (stop.stop_requested()) throw std::runtime_error("Cancelled");
+            // Committing the journal can block. Refresh the actual provider scope afterwards.
             if (f.category == Category::Projects) {
                 auto fresh = services.inventory.discover(request, generation, stop, {});
                 if (fresh.errors || fresh.interrupted ||
@@ -163,16 +174,13 @@ Receipt Session::apply(PlanId id, Confirmation confirmation, const std::stop_tok
                     throw std::runtime_error("Incomplete or changed workspace");
             }
             auto check = services.cleanup.prepare(f, request, stop, policy);
+            if (request.settings != services.settings.load_settings())
+                throw std::runtime_error("Settings or pins changed");
             if (check.finding.id != f.id || check.finding.path != f.path ||
                 check.operation != item.operation || check.executable != item.executable ||
                 check.tool_identity != item.tool_identity || check.scope != item.scope ||
                 now() >= item.expiry)
                 throw std::runtime_error("Expired or changed scope");
-            if (f.category != Category::Docker) out.before = services.cleanup.available(f);
-            out.state = "Started";
-            out.reason = "Completion unknown";
-            record = services.journal.write_receipt(f, out);
-            if (!record) throw std::runtime_error("Missing cleanup receipt");
             if (stop.stop_requested()) throw std::runtime_error("Cancelled");
             started = true;
             services.cleanup.execute(item, stop, request.timeout);
@@ -183,8 +191,16 @@ Receipt Session::apply(PlanId id, Confirmation confirmation, const std::stop_tok
             out.state = started ? "Partial" : stop.stop_requested() ? "Cancelled" : "Rejected";
             out.reason = e.what();
         }
+        if (started && f.category != Category::Docker) {
+            try {
+                out.space.after = services.cleanup.available(f);
+            } catch (const std::exception&) {
+                out.state = "Partial";
+                out.reason += " • available space unknown";
+                halt = true;
+            }
+        }
         try {
-            if (f.category != Category::Docker) out.after = services.cleanup.available(f);
             if (started) {
                 auto result = services.cleanup.verify(f, request.timeout);
                 if (f.category == Category::Docker && !result.complete)

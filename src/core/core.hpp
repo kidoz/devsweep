@@ -231,6 +231,7 @@ struct Snapshot : Inventory {
     bool profiled{};
     std::time_t started{}, finished{};
     bool interrupted{};
+    bool uncertain_cleanup{};
     std::optional<size_t> changes;
 };
 struct Policy {
@@ -254,10 +255,15 @@ struct Confirmation {
     PlanId revision{};
     bool accepted{};
 };
+struct SpaceChange {
+    std::optional<Bytes> estimated, before, after;
+    std::optional<std::int64_t> delta() const;
+    std::string text(std::string_view separator = "  •  ") const;
+};
 struct Outcome {
     ResourceId id;
     std::string state, reason;
-    std::optional<Bytes> before, after;
+    SpaceChange space;
     std::time_t time{};
     fs::path resource;
 };

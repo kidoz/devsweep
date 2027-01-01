@@ -200,9 +200,7 @@ int main(int argc, char** argv) {
             if (json) continue;
             std::cout << out.state << "  " << display(out.resource.string()) << "  "
                       << display(out.reason);
-            if (out.before && out.after)
-                std::cout << "  Available " << size_label(*out.before) << " → "
-                          << size_label(*out.after);
+            std::cout << "\n  " << out.space.text();
             std::cout << '\n';
         }
         std::shared_ptr<const Snapshot> after;

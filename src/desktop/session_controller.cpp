@@ -14,6 +14,7 @@
 #include <nk/model/abstract_list_model.h>
 #include <nk/model/selection_model.h>
 #include <nk/platform/application.h>
+#include <nk/platform/events.h>
 #include <nk/platform/window.h>
 #include <nk/widgets/box.h>
 #include <nk/widgets/button.h>
@@ -41,6 +42,12 @@ auto text_panel(std::string name, int lines) {
     panel->set_visible_rows(lines);
     panel->ensure_accessible().set_name(std::move(name));
     return panel;
+}
+void show_latest(nk::TextArea& panel, std::string text) {
+    panel.set_text(std::move(text));
+    // NodalKit places the caret at the end on replacement. History is newest first.
+    panel.handle_key_event(
+        {.type = nk::KeyEvent::Type::Press, .key = nk::KeyCode::Home, .modifiers = nk::Modifiers::Ctrl});
 }
 std::string folded(std::string text) {
     for (auto& c : text)
@@ -151,6 +158,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     std::shared_ptr<nk::Button> scan_button, review_button, toggle, pin, days;
     std::shared_ptr<nk::DataTable> table = nk::DataTable::create();
     std::shared_ptr<nk::SelectionModel> selection = std::make_shared<nk::SelectionModel>();
+    std::shared_ptr<nk::TextArea> receipts = text_panel("Cleanup receipts", 7);
     std::shared_ptr<nk::TextArea> panel = text_panel("Resource details", 12);
     std::shared_ptr<nk::TextField> target = nk::TextField::create();
     std::vector<std::shared_ptr<nk::Button>> filters;
@@ -246,13 +254,27 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         table->set_visible(false);
         chart_title->set_visible(true);
         chart->set_visible(!chart->points().empty());
-        panel->set_text(records.text());
+        std::ostringstream samples;
+        samples << "Volume samples\n";
+        for (const auto& sample : records.samples) {
+            std::tm local{};
+            if (localtime_r(&sample.time, &local))
+                samples << "\n" << std::put_time(&local, "%Y-%m-%d %H:%M:%S") << "\n";
+            samples << sample.volume << "  •  " << size_label(sample.available) << " available\n";
+        }
+        panel->ensure_accessible().set_name("Volume samples");
+        show_latest(*panel, records.samples.empty() ? "No recorded volume samples" : samples.str());
+        records.samples.clear();
+        show_latest(*receipts, records.receipts.empty() ? "No cleanup receipts" : records.text());
+        receipts->set_visible(true);
         status->set_text("Choose a resource category or type in the filter to return.");
         controls();
     }
     void refresh() {
         if (viewing_history) status->set_text("Select a resource to inspect it.");
         viewing_history = false;
+        receipts->set_visible(false);
+        panel->ensure_accessible().set_name("Resource details");
         chart_title->set_visible(false);
         chart->set_visible(false);
         table->set_visible(true);
@@ -349,6 +371,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                                       : "Select a resource to inspect it.");
         scan_notes = std::move(notes);
         refresh();
+        if (data->uncertain_cleanup && !data->errors)
+            status->set_text("Uncertain cleanup outcome. Open History before cleaning again.");
     }
     // Only the UI thread reads widget state. Worker results carry a request
     // number, so callbacks left in the event queue cannot replace newer data.
@@ -747,8 +771,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                 for (auto& r : receipt) {
                     message +=
                         r.state + "  " + display(r.resource.string()) + "  " + display(r.reason) + "\n";
-                    if (r.before && r.after)
-                        message += size_label(*r.before) + " → " + size_label(*r.after) + " available\n";
+                    message += r.space.text("\n") + "\n\n";
                     if (r.state == "Rejected")
                         for (size_t i = 0; i < c.visible.size(); ++i)
                             if (c.data->rows[c.visible[i]].id == r.id ||
@@ -757,7 +780,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                                 c.selection->select(i);
                             }
                 }
-                c.panel->set_text(message);
+                show_latest(*c.panel, std::move(message));
                 c.status->set_text("Review the cleanup results in Details.");
             };
         });
@@ -960,6 +983,10 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         chart_title->set_visible(false);
         center->append(chart_title);
         center->append(chart);
+        receipts->set_visible(false);
+        receipts->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        receipts->set_vertical_size_policy(nk::SizePolicy::Expanding);
+        center->append(receipts);
         body->append(center);
         auto detail = box();
         detail->append(nk::Label::create("Details"));
