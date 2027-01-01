@@ -55,6 +55,9 @@ struct VirtualFiles final : Filesystem {
     std::string socket_identity(const fs::path&) const override {
         throw std::logic_error("Unexpected Docker query");
     }
+    std::string read_regular(const fs::path&, size_t) const override {
+        throw std::logic_error("Unexpected file read");
+    }
     void check_cargo_locks(const fs::path&) const override {
         throw std::logic_error("Unexpected Cargo check");
     }

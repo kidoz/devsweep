@@ -49,6 +49,27 @@ std::string NativeFilesystem::installation(const fs::path& tool) const {
     return fs::canonical(tool).string() + ":" + std::to_string(s.st_dev) + ":" +
            std::to_string(s.st_ino) + ":" + std::to_string(s.st_ctime) + ":" + std::to_string(s.st_size);
 }
+std::string NativeFilesystem::read_regular(const fs::path& path, size_t limit) const {
+    const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) throw std::runtime_error("Cannot open " + path.string());
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } guard{fd};
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<uintmax_t>(st.st_size) > limit)
+        throw std::runtime_error("Invalid or oversized file: " + path.string());
+    std::string bytes(static_cast<size_t>(st.st_size), '\0');
+    size_t pos = 0;
+    while (pos < bytes.size()) {
+        auto n = read(fd, bytes.data() + pos, bytes.size() - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) throw std::runtime_error("Cannot read " + path.string());
+        pos += static_cast<size_t>(n);
+    }
+    return bytes;
+}
 void NativeFilesystem::check_cargo_locks(const fs::path& dir) const {
     for (auto name : {".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"}) {
         int fd = open((dir / name).c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);

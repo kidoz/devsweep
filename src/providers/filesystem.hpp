@@ -20,6 +20,7 @@ class Filesystem {
                             bool go_build = false) const = 0;
     virtual std::string installation(const fs::path&) const = 0;
     virtual std::string socket_identity(const fs::path&) const = 0;
+    virtual std::string read_regular(const fs::path&, size_t limit) const = 0;
     virtual void check_cargo_locks(const fs::path&) const = 0;
     virtual void visit_tree(const fs::path&, const VisitEntry&) const = 0;
     virtual void temporary(Snapshot&, const std::stop_token&) const = 0;
@@ -42,6 +43,7 @@ class NativeFilesystem final : public Filesystem {
                     bool go_build) const override;
     std::string installation(const fs::path&) const override;
     std::string socket_identity(const fs::path&) const override;
+    std::string read_regular(const fs::path&, size_t limit) const override;
     void check_cargo_locks(const fs::path&) const override;
     void visit_tree(const fs::path&, const VisitEntry&) const override;
     void temporary(Snapshot&, const std::stop_token&) const override;

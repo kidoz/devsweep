@@ -2,6 +2,7 @@
 #include "providers.hpp"
 #include "tool_json.hpp"
 #include <algorithm>
+#include <map>
 #include <sstream>
 
 namespace devsweep {
@@ -50,7 +51,29 @@ Args command(const CargoProfileClean& op) {
             "--target-dir",
             op.target.string()};
 }
-bool recognized(const fs::path& relative, bool dir, const Layout& l) {
+// Rust 1.75 can emit shorter base-36 object names. Require the exact
+// length-prefixed, terminated filename in the same session's compiler index.
+using ShortObjects = std::map<fs::path, std::set<std::string>>;
+void verify_short_objects(const ShortObjects& objects, const Tools& tools) {
+    size_t remaining = 16ULL * 1024 * 1024;
+    for (const auto& [session, names] : objects) {
+        if (tools.stop.stop_requested()) throw Timeout("Cancelled");
+        const auto index = tools.files.read_regular(session / "work-products.bin", remaining);
+        remaining -= index.size();
+        auto missing = names;
+        for (size_t i = 0; i < index.size() && !missing.empty(); ++i) {
+            const auto length = static_cast<unsigned char>(index[i]);
+            if ((length == 17 || length == 18) && i + length + 1 < index.size() &&
+                static_cast<unsigned char>(index[i + length + 1]) == 0xc1)
+                missing.erase(index.substr(i + 1, length));
+        }
+        if (!missing.empty())
+            throw std::runtime_error("Unrecognized Cargo content: " +
+                                     (session / *missing.begin()).string());
+    }
+}
+
+bool recognized(const fs::path& relative, bool dir, const Layout& l, ShortObjects& objects) {
     if (relative == ".") return dir;
     auto first = relative.begin()->string();
     auto name = relative.filename().string();
@@ -86,6 +109,16 @@ bool recognized(const fs::path& relative, bool dir, const Layout& l) {
                 (relative.extension().empty() || relative.extension() == ".json"))
                 return true;
         return name == "invoked.timestamp";
+    }
+    if (first == "incremental" && name.ends_with(".o") && (name.size() == 17 || name.size() == 18)) {
+        auto session = relative.parent_path();
+        if (session.parent_path().parent_path() != first ||
+            !session.filename().string().starts_with("s-") ||
+            relative.stem().string().find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz") !=
+                std::string::npos)
+            return false;
+        objects[l.target / "debug" / session].insert(name);
+        return true;
     }
     if (first == "incremental")
         return name == "dep-graph.bin" || name == "query-cache.bin" || name == "work-products.bin" ||
@@ -179,6 +212,7 @@ PlanItem cargo_preview(const Finding& f, const Tools& tools) {
             break;
         }
     }
+    ShortObjects objects;
     std::set<fs::path> expected{f.path};
     size_t bytes = f.path.string().size() + 1;
     tools.files.visit_tree(f.path, [&](const fs::path& p, fs::file_type type) {
@@ -186,12 +220,13 @@ PlanItem cargo_preview(const Finding& f, const Tools& tools) {
         const bool directory = type == fs::file_type::directory;
         if ((!directory && type != fs::file_type::regular) ||
             p.string().find_first_of("\r\n") != std::string::npos ||
-            !recognized(p.lexically_relative(f.path), directory, l))
+            !recognized(p.lexically_relative(f.path), directory, l, objects))
             throw std::runtime_error("Unrecognized Cargo content: " + p.string());
         bytes += p.string().size() + 1;
         if (bytes > 16ULL * 1024 * 1024) throw std::runtime_error("Cargo scope exceeds preview limit");
         expected.insert(p);
     });
+    verify_short_objects(objects, tools);
     auto args = command(op);
     args.insert(args.begin() + 1, "--dry-run");
     std::istringstream lines(tools.run(tool, args, op.workspace, Diagnostics::CargoPreview));

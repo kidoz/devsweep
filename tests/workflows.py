@@ -389,6 +389,20 @@ class Workflows(unittest.TestCase):
         run("git", "add", "-f", "target/debug/.cargo-lock")
         self.assertIn("Tracked", self.invoke("preview", self.root, *args, code=2))
         run("git", "rm", "--cached", "-f", "target/debug/.cargo-lock")
+        # A plausible short name alone must never authorize removal.
+        session = debug / "incremental" / "fixture-abc" / "s-one"
+        session.mkdir(parents=True)
+        index = session / "work-products.bin"
+        candidate = session / "3pbjv99ylco2fjr6.o"
+        candidate.touch()
+        index.write_bytes(b"\x13x" + candidate.name.encode() + b"\xc1")
+        self.assertIn("Unrecognized", self.invoke("preview", self.root, *args, code=2))
+        index.write_bytes(b"\x12" + candidate.name.encode() + b"\xc1")
+        self.invoke("preview", self.root, *args)
+        candidate.unlink()
+        index.unlink()
+        session.rmdir()
+        session.parent.rmdir()
         self.clean(*args, change=lambda: (debug / "notes").touch(), code=1)
         self.assertTrue((debug / "notes").exists())
         self.assertIn("Unrecognized", self.invoke("preview", self.root, *args, code=2))
