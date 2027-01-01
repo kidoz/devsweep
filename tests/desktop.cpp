@@ -1,0 +1,126 @@
+#include "controller.hpp"
+#include "discovery.hpp"
+#include "session.hpp"
+#include "store.hpp"
+#include <fstream>
+#include <iostream>
+#include <nk/model/abstract_list_model.h>
+#include <nk/model/selection_model.h>
+#include <nk/platform/application.h>
+#include <nk/platform/window.h>
+#include <nk/platform/window_inspector.h>
+#include <nk/widgets/button.h>
+#include <nk/widgets/data_table.h>
+#include <nk/widgets/dialog.h>
+#include <nk/widgets/text_area.h>
+#include <source_location>
+#include <unistd.h>
+
+using namespace devsweep;
+namespace {
+template <class T> T* find(nk::Widget* widget, std::string_view label = {}) {
+    if (auto match = dynamic_cast<T*>(widget)) {
+        if constexpr (std::is_same_v<T, nk::Button>) {
+            if (match->label() == label) return match;
+        } else
+            return match;
+    }
+    for (auto& child : widget->children())
+        if (auto* match = find<T>(child.get(), label)) return match;
+    return nullptr;
+}
+void require(bool ok, std::source_location loc = std::source_location::current()) {
+    if (!ok) throw std::runtime_error("Dashboard check failed at " + std::to_string(loc.line()));
+}
+} // namespace
+int main(int argc, char** argv) {
+    char path[] = "/tmp/devsweep-dashboard-XXXXXX";
+    require(mkdtemp(path) != nullptr);
+    auto root = fs::canonical(path);
+    auto file = root / "go-build/ab/file";
+    fs::create_directories(file.parent_path());
+    fs::create_directories(root / "project/node_modules");
+    std::ofstream(root / "project/package.json") << "{}";
+    std::ofstream(file) << "generated";
+    std::ofstream(root / "go") << R"(#!/bin/sh
+case "$1" in
+env) echo "{\"GOCACHE\":\"$HOME/go-build\",\"GOMODCACHE\":\"$HOME/mod\"}";;
+version) echo test;;
+clean) [ "$2" = "-cache" ] && /bin/rm "$HOME/go-build/ab/file";;
+*) exit 1;;
+esac
+)";
+    fs::permissions(root / "go", fs::perms::owner_all);
+    setenv("HOME", root.c_str(), 1);
+    setenv("PATH", root.c_str(), 1);
+    nk::Application app(argc, argv);
+    nk::Window window({.title = "DevSweep dashboard test", .width = 1360, .height = 740});
+    Options opts;
+    opts.request.roots = {root / "project"};
+    opts.request.caches = true;
+    LocalResources resources;
+    LocalStore store;
+    Session session(resources, store);
+    auto dashboard_owner = dashboard(app, window, opts, session, store);
+    window.present();
+    auto click = [&](std::string_view label) {
+        auto* b = find<nk::Button>(window.child(), label);
+        require(b && b->is_sensitive());
+        b->on_clicked().emit();
+    };
+    int stage = 0;
+    (void)app.event_loop().set_interval(std::chrono::milliseconds(100), [&] {
+        auto* table = find<nk::DataTable>(window.child());
+        if (!table || !table->model() || !find<nk::Button>(window.child(), "Scan")) return;
+        if (stage == 0) {
+            require(table->model()->row_count() == 2);
+            require(session.snapshot().rows.size() == 2);
+            require(!find<nk::Button>(window.child(), "Review (0)")->is_sensitive());
+            click("Package caches (!)");
+            require(table->model()->row_count() == 1);
+            table->selection_model()->select(0);
+            require(table->ensure_accessible().name().find("go-build") != std::string_view::npos);
+            click("Add to review");
+            click("All resources");
+            require(table->ensure_accessible().name() == "Storage resources");
+            require(find<nk::TextArea>(window.child())->text().find("go-build") == std::string::npos);
+            require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
+            click("Age filter");
+            click("Show all ages");
+            table->sort_by_column(2, nk::DataTableSortDirection::Descending);
+            click("Review (1)");
+            ++stage;
+        } else if (stage < 3) {
+            auto* dialog = dashboard_owner->dialog.get();
+            if (!dialog || !dialog->is_presented()) return;
+            require(find<nk::TextArea>(dialog)->text().find(file.parent_path().parent_path().string()) !=
+                    std::string::npos);
+            require(nk::has_flag(find<nk::Button>(dialog, "Cancel")->state_flags(),
+                                 nk::StateFlags::Focused));
+            require(bool(window.inspector().capture_debug_screenshot()));
+            if (stage == 1) {
+                dialog->close(nk::DialogResponse::Cancel);
+                require(fs::exists(file));
+                click("Review (1)");
+            } else
+                dialog->close(nk::DialogResponse::Accept);
+            ++stage;
+        } else {
+            require(!fs::exists(file) && fs::exists(root / "project/package.json"));
+            require(find<nk::Button>(window.child(), "Review (0)") != nullptr);
+            click("History");
+            require(find<nk::TextArea>(window.child())->text().find("Completed") != std::string::npos);
+            std::cout
+                << "Selection, sort, filter, modal cancellation and confirmed fixture cleanup passed\n";
+            app.quit();
+        }
+    });
+    (void)app.event_loop().set_timeout(std::chrono::seconds(12), [&] {
+        std::cerr << "Timed out in stage " << stage << '\n';
+        app.quit(1);
+    });
+    int result = app.run();
+    dashboard_owner.reset();
+    fs::remove_all(root);
+    return result;
+}

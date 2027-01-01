@@ -1,0 +1,499 @@
+#include "controller.hpp"
+#include "session.hpp"
+#include "state.hpp"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <nk/model/abstract_list_model.h>
+#include <nk/model/selection_model.h>
+#include <nk/platform/application.h>
+#include <nk/platform/window.h>
+#include <nk/widgets/box.h>
+#include <nk/widgets/button.h>
+#include <nk/widgets/check_box.h>
+#include <nk/widgets/data_table.h>
+#include <nk/widgets/dialog.h>
+#include <nk/widgets/label.h>
+#include <nk/widgets/text_area.h>
+#include <nk/widgets/text_field.h>
+#include <thread>
+
+namespace devsweep {
+namespace {
+using namespace std::chrono_literals;
+auto box(nk::Orientation direction = nk::Orientation::Vertical) {
+    return nk::Box::create(direction, 10);
+}
+auto text_panel(std::string name, int lines) {
+    auto panel = nk::TextArea::create();
+    panel->set_editable(false);
+    panel->set_visible_rows(lines);
+    panel->ensure_accessible().set_name(std::move(name));
+    return panel;
+}
+struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
+    nk::Application& app;
+    nk::Window& window;
+    Options opts;
+    Session& session;
+    StateStore& store;
+    Snapshot data;
+    std::vector<ResourceId> chosen;
+    std::vector<size_t> visible;
+    std::optional<size_t> focused;
+    std::vector<nk::ScopedConnection> connections;
+    nk::ScopedConnection response;
+    std::shared_ptr<nk::Label> header = nk::Label::create("Measuring available space"),
+                               status = nk::Label::create(), alert = nk::Label::create(),
+                               coverage = nk::Label::create();
+    std::shared_ptr<nk::Button> scan_button, review_button, toggle, pin, days;
+    std::shared_ptr<nk::DataTable> table = nk::DataTable::create();
+    std::shared_ptr<nk::SelectionModel> selection = std::make_shared<nk::SelectionModel>();
+    std::shared_ptr<nk::TextArea> panel = text_panel("Resource details", 12);
+    std::shared_ptr<nk::TextField> target = nk::TextField::create();
+    std::vector<std::shared_ptr<nk::Button>> filters;
+    std::shared_ptr<nk::TextField> folder = nk::TextField::create();
+    std::vector<std::shared_ptr<nk::CheckBox>> providers;
+    std::map<VolumeId, std::string> warnings;
+    std::string scan_notes;
+    int filter = -1;
+    size_t epoch{};
+    bool busy = false;
+    std::jthread worker, monitor;
+
+    Controller(nk::Application& app, nk::Window& window, Options o, Session& session, StateStore& store)
+        : app(app), window(window), opts(std::move(o)), session(session), store(store) {}
+    ~Controller() {
+        worker.request_stop();
+        monitor.request_stop();
+    }
+    auto button(std::shared_ptr<nk::Box> parent, std::string title, std::function<void()> action) {
+        auto b = nk::Button::create(std::move(title));
+        b->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        connections.emplace_back(b->on_clicked().connect([this, action] {
+            try {
+                action();
+            } catch (const std::exception& e) {
+                status->set_text(e.what());
+            }
+        }));
+        parent->append(b);
+        return b;
+    }
+    bool checked(const Finding& f) const {
+        return std::find(chosen.begin(), chosen.end(), f.id) != chosen.end();
+    }
+    void controls() {
+        for (auto& check : providers)
+            check->set_sensitive(!busy);
+        scan_button->set_label(busy ? "Cancel" : "Scan");
+        review_button->set_label("Review (" + std::to_string(chosen.size()) + ")");
+        review_button->set_sensitive(!busy && !chosen.empty() && !data.errors);
+        toggle->set_sensitive(!busy && focused && eligible(data.rows[*focused], opts.policy));
+        toggle->set_label(focused && checked(data.rows[*focused]) ? "Remove from review"
+                                                                  : "Add to review");
+        pin->set_sensitive(!busy && focused && data.rows[*focused].category == Category::Projects &&
+                           (!data.rows[*focused].pinned ||
+                            opts.request.settings.pins.contains(data.rows[*focused].owners.front())));
+        pin->set_label(focused && data.rows[*focused].pinned ? "Unpin project" : "Pin project");
+    }
+    void focus(size_t source) {
+        if (source >= visible.size()) return;
+        focused = visible[source];
+        auto& f = data.rows[*focused];
+        table->ensure_accessible().set_name("Storage resources • " + f.kind + " " +
+                                            display(f.path.string()) + " • " + f.status());
+        panel->set_text(details(f));
+        controls();
+    }
+    void refresh() {
+        focused.reset();
+        selection->clear();
+        table->ensure_accessible().set_name("Storage resources");
+        panel->set_text(scan_notes.empty() ? "No items selected." : scan_notes);
+        days->set_label(opts.old_only ? "Show all ages" : "Age filter");
+        table->set_model(nullptr);
+        visible.clear();
+        std::vector<std::string> paths;
+        for (size_t i = 0; i < data.rows.size(); ++i) {
+            auto& f = data.rows[i];
+            if (filter == 4 ? eligible(f, opts.policy) : (filter >= 0 && int(f.category) != filter))
+                continue;
+            if (opts.old_only &&
+                (!f.latest || f.latest > std::time(nullptr) - 86400LL * opts.policy.days))
+                continue;
+            visible.push_back(i);
+            paths.push_back(display(f.path.string()));
+        }
+        table->set_model(std::make_shared<nk::StringListModel>(std::move(paths)));
+        table->set_selection_model(selection);
+        title();
+        controls();
+    }
+    void title() {
+        std::string text;
+        for (auto& [_, v] : data.volumes)
+            text += summary(v) + "\n";
+        if (!text.empty()) {
+            text.pop_back();
+            header->set_text(text);
+        }
+        if (data.finished)
+            coverage->set_text((filter < 0 ? "All resources" : std::string(filters[filter]->label())) +
+                               "   •   " + std::to_string(visible.size()) + " of " +
+                               std::to_string(data.rows.size()) + " shown   •   " +
+                               (data.changes ? std::to_string(*data.changes) + " changed   •   " : "") +
+                               (data.errors ? "Partial coverage" : "Complete walk") +
+                               "   •   Last scan " +
+                               std::to_string((std::time(nullptr) - data.finished) / 60) + " min ago");
+    }
+    void show(Snapshot s) {
+        if (s.interrupted) {
+            status->set_text("Interrupted. Previous results retained. Scan again before review.");
+            for (auto& [name, msg] : s.providers)
+                if (msg != "Available") panel->set_text(name + "  " + msg);
+            return;
+        }
+        table->set_model(nullptr);
+        data = std::move(s);
+        std::string notes;
+        for (auto& issue : data.issues)
+            notes += issue + "\n";
+        std::set<int> errors;
+        for (auto& [name, msg] : data.providers) {
+            notes += name + "  " + msg + "\n";
+            if (msg != "Available" && msg != "No populated cache")
+                errors.insert(name == "Docker" ? 2 : name == "Cargo" ? 0 : name == "Temporary" ? 3 : 1);
+        }
+        int i = 0;
+        for (auto label : {"Projects", "Package caches", "Docker", "Temporary files", "Protected"}) {
+            filters[i]->set_label(std::string(label) + (errors.contains(i) ? " (!)" : ""));
+            ++i;
+        }
+        status->set_text(data.errors ? "Some paths could not be inspected. Cleanup disabled."
+                                     : "Select a resource to inspect it.");
+        scan_notes = std::move(notes);
+        refresh();
+    }
+    // Only the UI thread reads widget state. Worker results carry a request
+    // number, so callbacks left in the event queue cannot replace newer data.
+    using Update = std::function<void(Controller&)>;
+    void launch(std::function<Update(std::stop_token, EventSink)> job) {
+        if (busy) return;
+        busy = true;
+        controls();
+        auto post = [weak = weak_from_this(), serial = ++epoch, &loop = app.event_loop()](auto update,
+                                                                                          bool done) {
+            loop.post([weak, serial, update = std::move(update), done] {
+                if (auto self = weak.lock(); self && self->epoch == serial) {
+                    if (done) self->busy = false;
+                    update(*self);
+                    self->controls();
+                }
+            });
+        };
+        worker = std::jthread([job = std::move(job), post](std::stop_token token) {
+            try {
+                // Bound pending progress to one UI callback even if rendering stalls.
+                auto pending = std::make_shared<std::atomic_bool>(false);
+                auto progress = [post, pending](Event e) {
+                    if (pending->exchange(true)) return;
+                    post(
+                        [e = std::move(e), pending](Controller& c) {
+                            pending->store(false);
+                            if (e.sample)
+                                c.header->set_text(e.message);
+                            else
+                                c.status->set_text(
+                                    e.message +
+                                    (e.entries ? "  " + std::to_string(e.entries) + " entries" : ""));
+                        },
+                        false);
+                };
+                post(job(token, progress), true);
+            } catch (const std::exception& e) {
+                post([msg = std::string(e.what())](Controller& c) { c.status->set_text(msg); }, true);
+            }
+        });
+    }
+    void scan() {
+        if (busy) {
+            worker.request_stop();
+            return;
+        }
+        if (opts.request.roots.empty()) {
+            fs::path path(folder->text());
+            if (!path.is_absolute() || !fs::is_directory(path))
+                throw std::runtime_error("Enter an absolute project folder");
+            opts.request.roots = {fs::canonical(path)};
+            folder->set_visible(false);
+            header->set_visible(true);
+            start_monitor();
+        }
+        chosen.clear();
+        launch([this, req = opts.request](std::stop_token token, EventSink sink) {
+            auto result = session.scan(req, token, sink);
+            return [s = std::move(result)](Controller& c) mutable { c.show(std::move(s)); };
+        });
+    }
+    void apply(PlanId id) {
+        chosen.clear();
+        launch([this, id, req = opts.request](std::stop_token token, EventSink sink) {
+            auto receipt = session.apply(id, {id, true}, token, sink);
+            auto after = session.scan(req, token, sink);
+            return [after = std::move(after), receipt = std::move(receipt)](Controller& c) mutable {
+                c.filter = -1;
+                c.opts.old_only = false;
+                c.show(std::move(after));
+                std::string message;
+                for (auto& r : receipt) {
+                    message +=
+                        r.state + "  " + display(r.resource.string()) + "  " + display(r.reason) + "\n";
+                    if (r.before && r.after)
+                        message += size_label(*r.before) + " → " + size_label(*r.after) + " available\n";
+                    if (r.state == "Rejected")
+                        for (size_t i = 0; i < c.visible.size(); ++i)
+                            if (c.data.rows[c.visible[i]].id == r.id ||
+                                c.data.rows[c.visible[i]].path == r.resource) {
+                                c.table->reveal_row(i);
+                                c.selection->select(i);
+                            }
+                }
+                c.panel->set_text(message);
+                c.status->set_text("Review the cleanup results in Details.");
+            };
+        });
+    }
+    void confirm(const Plan& plan) {
+        dialog = nk::Dialog::create("Review cleanup");
+        auto text = text_panel("Exact cleanup scope and consequences", 17);
+        text->set_text(review(plan, data));
+        dialog->set_minimum_panel_width(760);
+        dialog->set_content(text);
+        dialog->add_button("Cancel", nk::DialogResponse::Cancel);
+        dialog->add_button("Clean reviewed items", nk::DialogResponse::Accept,
+                           nk::DialogButtonStyle::Destructive);
+        dialog->set_default_response(nk::DialogResponse::Cancel);
+        response =
+            nk::ScopedConnection(dialog->on_response().connect([this, id = plan.revision](auto result) {
+                if (result == nk::DialogResponse::Accept) apply(id);
+            }));
+        dialog->present(window);
+    }
+    void start_monitor() {
+        monitor = std::jthread(
+            [this, weak = weak_from_this(), roots = opts.request.roots](std::stop_token token) {
+                session.monitor({roots}, token, [&](Event e) {
+                    app.event_loop().post([weak, e] {
+                        auto c = weak.lock();
+                        if (!c || !e.sample) return;
+                        auto& v = *e.sample;
+                        if (c->data.volumes.contains(v.id)) {
+                            auto& current = c->data.volumes.at(v.id);
+                            current.available = v.available;
+                            current.capacity = v.capacity;
+                            c->title();
+                        }
+                        if (e.message == "Sample") return;
+                        if (e.message == "Low space")
+                            c->warnings[v.id] =
+                                "Low space on " + display(v.root.string()) + " • Scan to refresh";
+                        else
+                            c->warnings.erase(v.id);
+                        std::string message;
+                        for (auto& [_, warning] : c->warnings)
+                            message += warning + "  ";
+                        c->alert->set_text(message);
+                    });
+                });
+            });
+    }
+    void setup() {
+        auto root = box();
+        root->set_margin(nk::Insets::uniform(18));
+        auto top = box(nk::Orientation::Horizontal);
+        top->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        header->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        header->add_style_class("heading");
+        coverage->add_style_class("muted");
+        top->append(header);
+        if (opts.request.roots.empty()) {
+            header->set_visible(false);
+            folder->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+            folder->set_placeholder("Absolute path to a project folder");
+            folder->ensure_accessible().set_name("Project folder");
+            top->append(folder);
+        }
+        scan_button = button(top, "Scan", [this] { scan(); });
+        scan_button->set_horizontal_size_policy(nk::SizePolicy::Fixed);
+        scan_button->add_style_class("suggested");
+        root->append(top);
+        root->append(coverage);
+        root->append(alert);
+        auto body = box(nk::Orientation::Horizontal);
+        body->set_vertical_size_policy(nk::SizePolicy::Expanding);
+        body->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        auto side = box();
+        button(side, "All resources", [this] {
+            filter = -1;
+            refresh();
+        });
+        for (auto label : {"Projects", "Package caches", "Docker", "Temporary files", "Protected"}) {
+            filters.push_back(button(side, label, [this, i = int(filters.size())] {
+                filter = i;
+                refresh();
+            }));
+        }
+        days = button(side, "Age filter", [this] {
+            opts.old_only = !opts.old_only;
+            refresh();
+        });
+        days->set_tooltip("Only resources unchanged for " + std::to_string(opts.policy.days) + " days");
+        button(side, "History", [this] { panel->set_text(store.history()); });
+        side->append(nk::Label::create("Include in scan"));
+        auto provider = [&](std::string label, bool& enabled) {
+            auto check = nk::CheckBox::create(label);
+            check->set_checked(enabled);
+            connections.emplace_back(check->on_toggled().connect([this, &enabled](bool on) {
+                enabled = on;
+                if (!opts.request.roots.empty()) scan();
+            }));
+            side->append(check);
+            providers.push_back(check);
+        };
+        provider("Trust Cargo projects", opts.request.trust_cargo);
+        providers.back()->set_tooltip("Run Cargo metadata in every workspace under the selected roots");
+        provider("Package tools", opts.request.caches);
+        provider("Local Docker", opts.request.docker);
+        provider("DevSweep temp", opts.request.temporary);
+        body->append(side);
+        table->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        table->set_vertical_size_policy(nk::SizePolicy::Expanding);
+        table->set_row_height(35);
+        table->ensure_accessible().set_name("Storage resources");
+        std::vector<nk::DataTableColumn> columns;
+        int n = 0;
+        for (auto label : {"Resource", "Owner", "Allocated", "Estimate", "Age", "Status"}) {
+            nk::DataTableColumn col;
+            col.id = label;
+            col.title = label;
+            col.width = std::array{186, 104, 104, 98, 76, 88}[n];
+            col.expand = n == 0 ? 1 : 0;
+            col.text = [this, n](auto&, size_t i) -> std::string {
+                auto& f = data.rows[visible.at(i)];
+                switch (n) {
+                case 0:
+                    return (checked(f) ? "✓ " : "") + f.kind + "  " +
+                           display(f.path.filename().string());
+                case 1:
+                    return f.owners.empty() ? "—" : display(f.owners.front().filename().string());
+                case 2:
+                    return f.size_known ? size_label(f.allocated) : "Unknown";
+                case 3:
+                    return f.action ? size_label(f.recovery) : "—";
+                case 4:
+                    return f.latest ? std::to_string((std::time(nullptr) - f.latest) / 86400) + " d"
+                                    : "—";
+                default:
+                    return f.status() == "Review" && !eligible(f, opts.policy) ? "Recent" : f.status();
+                }
+            };
+            if (n >= 2 && n <= 4)
+                col.less = [this, n](auto&, size_t i, size_t j) {
+                    auto& a = data.rows[visible.at(i)];
+                    auto& b = data.rows[visible.at(j)];
+                    return n == 2   ? a.allocated < b.allocated
+                           : n == 3 ? a.recovery < b.recovery
+                                    : a.latest > b.latest;
+                };
+            columns.push_back(std::move(col));
+            ++n;
+        }
+        table->set_columns(std::move(columns));
+        connections.emplace_back(selection->on_selection_changed().connect([this] {
+            if (!selection->selected_rows().empty()) focus(*selection->selected_rows().begin());
+        }));
+        connections.emplace_back(table->on_row_activated().connect([this](size_t i) { focus(i); }));
+        body->append(table);
+        auto detail = box();
+        detail->append(nk::Label::create("Details"));
+        detail->set_vertical_size_policy(nk::SizePolicy::Expanding);
+        panel->set_vertical_size_policy(nk::SizePolicy::Expanding);
+        detail->append(panel);
+        pin = button(detail, "Pin project", [this] {
+            if (!focused || busy) return;
+            auto& f = data.rows[*focused];
+            auto& pins = opts.request.settings.pins;
+            if (f.pinned)
+                pins.erase(f.owners.front());
+            else
+                pins.insert(f.owners.front());
+            store.save_settings(opts.request.settings);
+            scan();
+        });
+        toggle = button(detail, "Add to review", [this] {
+            if (!focused || busy) return;
+            auto& f = data.rows[*focused];
+            if (checked(f))
+                std::erase(chosen, f.id);
+            else if (eligible(f, opts.policy))
+                chosen.push_back(f.id);
+            controls();
+            table->queue_redraw();
+        });
+        review_button = button(detail, "Review", [this] {
+            launch([this, ids = chosen, id = data.generation, p = opts.policy](std::stop_token stop,
+                                                                               EventSink) {
+                auto plan = session.preview(id, ids, p, stop);
+                return [plan = std::move(plan)](Controller& c) { c.confirm(plan); };
+            });
+        });
+        target->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        target->set_placeholder("Free space target in GiB");
+        target->ensure_accessible().set_name("Target available GiB");
+        detail->append(target);
+        button(detail, "Set target for shown volumes", [this] {
+            if (busy) return;
+            auto s = target->text();
+            unsigned v{};
+            auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (ec != std::errc{} || p != s.data() + s.size() || v > 1000000)
+                throw std::runtime_error("Enter whole GiB");
+            for (auto& [id, _] : data.volumes)
+                opts.request.settings.targets[id] = GiB * v;
+            store.save_settings(opts.request.settings);
+            scan();
+        });
+        body->append(detail);
+        root->append(body);
+        root->append(status);
+        auto frame = box();
+        root->set_vertical_size_policy(nk::SizePolicy::Expanding);
+        root->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        frame->append(root);
+        window.set_child(frame);
+        connections.emplace_back(window.on_close_requested().connect([this] { app.quit(); }));
+        controls();
+        if (!opts.request.roots.empty()) {
+            scan();
+            start_monitor();
+        }
+        (void)app.event_loop().set_interval(1min, [weak = weak_from_this()] {
+            if (auto c = weak.lock(); c && !c->busy) {
+                c->title();
+                if (c->data.finished && std::time(nullptr) - c->data.finished > 1800 &&
+                    c->chosen.empty() && !c->focused && (!c->dialog || !c->dialog->is_presented()))
+                    c->scan();
+            }
+        });
+    }
+};
+} // namespace
+std::shared_ptr<Dashboard> dashboard(nk::Application& app, nk::Window& window, Options opts,
+                                     Session& session, StateStore& store) {
+    auto controller = std::make_shared<Controller>(app, window, std::move(opts), session, store);
+    controller->setup();
+    return controller;
+}
+} // namespace devsweep
