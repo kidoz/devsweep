@@ -1,36 +1,29 @@
 #include "discovery.hpp"
-#include "inventory.hpp"
-#include "providers.hpp"
-#include <algorithm>
+#include "registry.hpp"
 
 namespace devsweep {
-Volume LocalResources::volume(const fs::path& path) {
-    return sample(fs::canonical(path));
+Volume LocalInventory::volume(const fs::path& path) {
+    return providers.files().sample(providers.files().canonical(path));
 }
-PlanItem LocalResources::prepare(const Finding& f, const ScanRequest& request, std::stop_token stop,
-                                 Policy policy) {
-    return devsweep::prepare(f, request, {stop, request.timeout}, policy);
+PlanItem LocalCleanup::prepare(const Finding& f, const ScanRequest& request, const std::stop_token& stop,
+                               Policy policy) {
+    return providers.prepare(f, request, stop, policy);
 }
-void LocalResources::execute(const PlanItem& item, std::stop_token stop,
-                             std::chrono::milliseconds timeout) {
-    devsweep::execute(item, {stop, timeout});
+void LocalCleanup::execute(const PlanItem& item, const std::stop_token& stop,
+                           std::chrono::milliseconds timeout) {
+    providers.execute(item, stop, timeout);
 }
-Bytes LocalResources::available(const Finding& f) {
-    return fs::space(f.path.parent_path()).available;
+Bytes LocalCleanup::available(const Finding& f) {
+    return providers.files().available(f.path.parent_path());
 }
-Verification LocalResources::verify(const Finding& f, std::chrono::milliseconds timeout) {
+Verification LocalCleanup::verify(const Finding& f, std::chrono::milliseconds timeout) {
     // Even cancelled operations may have changed the resource. Observe with a fresh token.
     if (f.category == Category::Docker) {
-        Snapshot observed;
-        docker(observed, {{}, timeout});
-        if (observed.providers["Docker"] != "Available" ||
-            std::any_of(observed.rows.begin(), observed.rows.end(),
-                        [&](auto& row) { return row.path == f.path; }))
-            return {false, "Image still present"};
+        if (!providers.image_removed(f, timeout)) return {false, "Image still present"};
         return {true, {}};
     }
-    if (!fs::exists(f.path)) return {true, {}};
-    auto remaining = measure(f.path, {}, {}, f.kind == "Go build");
+    if (!providers.files().exists(f.path)) return {true, {}};
+    auto remaining = providers.files().measure(f.path, {}, {}, f.kind == "Go build");
     return {!remaining.partial && remaining.recovery == 0 && !remaining.unsafe,
             size_label(remaining.allocated) + " remains"};
 }

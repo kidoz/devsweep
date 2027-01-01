@@ -37,7 +37,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     nk::Window& window;
     Options opts;
     Session& session;
-    StateStore& store;
+    SettingsStore& settings;
+    HistoryStore& history;
     Snapshot data;
     std::vector<ResourceId> chosen;
     std::vector<size_t> visible;
@@ -62,16 +63,19 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     bool busy = false;
     std::jthread worker, monitor;
 
-    Controller(nk::Application& app, nk::Window& window, Options o, Session& session, StateStore& store)
-        : app(app), window(window), opts(std::move(o)), session(session), store(store) {}
+    Controller(nk::Application& app, nk::Window& window, Options o, Session& session,
+               SettingsStore& settings, HistoryStore& history)
+        : app(app), window(window), opts(std::move(o)), session(session), settings(settings),
+          history(history) {}
     ~Controller() {
         worker.request_stop();
         monitor.request_stop();
     }
-    auto button(std::shared_ptr<nk::Box> parent, std::string title, std::function<void()> action) {
+    auto button(const std::shared_ptr<nk::Box>& parent, std::string title,
+                std::function<void()> action) {
         auto b = nk::Button::create(std::move(title));
         b->set_horizontal_size_policy(nk::SizePolicy::Expanding);
-        connections.emplace_back(b->on_clicked().connect([this, action] {
+        connections.emplace_back(b->on_clicked().connect([this, action = std::move(action)] {
             try {
                 action();
             } catch (const std::exception& e) {
@@ -152,17 +156,17 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         if (s.interrupted) {
             status->set_text("Interrupted. Previous results retained. Scan again before review.");
             for (auto& [name, msg] : s.providers)
-                if (msg != "Available") panel->set_text(name + "  " + msg);
+                if (msg != "Available") panel->set_text(std::string(name).append("  ").append(msg));
             return;
         }
         table->set_model(nullptr);
         data = std::move(s);
         std::string notes;
         for (auto& issue : data.issues)
-            notes += issue + "\n";
+            notes.append(issue).push_back('\n');
         std::set<int> errors;
         for (auto& [name, msg] : data.providers) {
-            notes += name + "  " + msg + "\n";
+            notes.append(name).append("  ").append(msg).push_back('\n');
             if (msg != "Available" && msg != "No populated cache")
                 errors.insert(name == "Docker" ? 2 : name == "Cargo" ? 0 : name == "Temporary" ? 3 : 1);
         }
@@ -179,7 +183,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     // Only the UI thread reads widget state. Worker results carry a request
     // number, so callbacks left in the event queue cannot replace newer data.
     using Update = std::function<void(Controller&)>;
-    void launch(std::function<Update(std::stop_token, EventSink)> job) {
+    void launch(std::function<Update(const std::stop_token&, const EventSink&)> job) {
         if (busy) return;
         busy = true;
         controls();
@@ -193,7 +197,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                 }
             });
         };
-        worker = std::jthread([job = std::move(job), post](std::stop_token token) {
+        worker = std::jthread([job = std::move(job), post](const std::stop_token& token) {
             try {
                 // Bound pending progress to one UI callback even if rendering stalls.
                 auto pending = std::make_shared<std::atomic_bool>(false);
@@ -232,14 +236,14 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             start_monitor();
         }
         chosen.clear();
-        launch([this, req = opts.request](std::stop_token token, EventSink sink) {
+        launch([this, req = opts.request](const std::stop_token& token, const EventSink& sink) {
             auto result = session.scan(req, token, sink);
             return [s = std::move(result)](Controller& c) mutable { c.show(std::move(s)); };
         });
     }
     void apply(PlanId id) {
         chosen.clear();
-        launch([this, id, req = opts.request](std::stop_token token, EventSink sink) {
+        launch([this, id, req = opts.request](const std::stop_token& token, const EventSink& sink) {
             auto receipt = session.apply(id, {id, true}, token, sink);
             auto after = session.scan(req, token, sink);
             return [after = std::move(after), receipt = std::move(receipt)](Controller& c) mutable {
@@ -283,9 +287,9 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     }
     void start_monitor() {
         monitor = std::jthread(
-            [this, weak = weak_from_this(), roots = opts.request.roots](std::stop_token token) {
+            [this, weak = weak_from_this(), roots = opts.request.roots](const std::stop_token& token) {
                 session.monitor({roots}, token, [&](Event e) {
-                    app.event_loop().post([weak, e] {
+                    app.event_loop().post([weak, e = std::move(e)] {
                         auto c = weak.lock();
                         if (!c || !e.sample) return;
                         auto& v = *e.sample;
@@ -350,10 +354,10 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             refresh();
         });
         days->set_tooltip("Only resources unchanged for " + std::to_string(opts.policy.days) + " days");
-        button(side, "History", [this] { panel->set_text(store.history()); });
+        button(side, "History", [this] { panel->set_text(history.read_history()); });
         side->append(nk::Label::create("Include in scan"));
         auto provider = [&](std::string label, bool& enabled) {
-            auto check = nk::CheckBox::create(label);
+            auto check = nk::CheckBox::create(std::move(label));
             check->set_checked(enabled);
             connections.emplace_back(check->on_toggled().connect([this, &enabled](bool on) {
                 enabled = on;
@@ -378,7 +382,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             nk::DataTableColumn col;
             col.id = label;
             col.title = label;
-            col.width = std::array{186, 104, 104, 98, 76, 88}[n];
+            col.width = std::array{186.f, 104.f, 104.f, 98.f, 76.f, 88.f}[n];
             col.expand = n == 0 ? 1 : 0;
             col.text = [this, n](auto&, size_t i) -> std::string {
                 auto& f = data.rows[visible.at(i)];
@@ -429,7 +433,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                 pins.erase(f.owners.front());
             else
                 pins.insert(f.owners.front());
-            store.save_settings(opts.request.settings);
+            settings.save_settings(opts.request.settings);
             scan();
         });
         toggle = button(detail, "Add to review", [this] {
@@ -443,8 +447,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             table->queue_redraw();
         });
         review_button = button(detail, "Review", [this] {
-            launch([this, ids = chosen, id = data.generation, p = opts.policy](std::stop_token stop,
-                                                                               EventSink) {
+            launch([this, ids = chosen, id = data.generation,
+                    p = opts.policy](const std::stop_token& stop, const EventSink&) {
                 auto plan = session.preview(id, ids, p, stop);
                 return [plan = std::move(plan)](Controller& c) { c.confirm(plan); };
             });
@@ -462,7 +466,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                 throw std::runtime_error("Enter whole GiB");
             for (auto& [id, _] : data.volumes)
                 opts.request.settings.targets[id] = GiB * v;
-            store.save_settings(opts.request.settings);
+            settings.save_settings(opts.request.settings);
             scan();
         });
         body->append(detail);
@@ -491,8 +495,9 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
 };
 } // namespace
 std::shared_ptr<Dashboard> dashboard(nk::Application& app, nk::Window& window, Options opts,
-                                     Session& session, StateStore& store) {
-    auto controller = std::make_shared<Controller>(app, window, std::move(opts), session, store);
+                                     Session& session, SettingsStore& settings, HistoryStore& history) {
+    auto controller =
+        std::make_shared<Controller>(app, window, std::move(opts), session, settings, history);
     controller->setup();
     return controller;
 }

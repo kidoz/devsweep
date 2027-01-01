@@ -1,20 +1,17 @@
+#include "application.hpp"
 #include "controller.hpp"
-#include "discovery.hpp"
-#include "session.hpp"
-#include "store.hpp"
 #include <iostream>
 #include <nk/platform/application.h>
 #include <nk/platform/window.h>
 
 int main(int argc, char** argv) {
     try {
-        devsweep::LocalResources resources;
-        devsweep::LocalStore store;
-        auto opts = devsweep::options(argc, argv, resources, store, true);
-        devsweep::Session session(resources, store);
+        devsweep::Application application;
+        auto opts = application.parse(argc, argv, true);
         nk::Application app(argc, argv);
         nk::Window window({.title = "DevSweep", .app_id = "devsweep", .width = 1360, .height = 740});
-        auto controller = devsweep::dashboard(app, window, std::move(opts), session, store);
+        auto controller = devsweep::dashboard(app, window, std::move(opts), application.session(),
+                                              application.settings(), application.history());
         window.present();
         return app.run();
     } catch (const std::exception& e) {

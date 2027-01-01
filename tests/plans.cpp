@@ -1,6 +1,4 @@
-#include "discovery.hpp"
-#include "session.hpp"
-#include "store.hpp"
+#include "application.hpp"
 #include <fstream>
 #include <iostream>
 #include <unistd.h>
@@ -18,7 +16,7 @@ template <class F> void reject(F attempt) {
     throw std::runtime_error("Expected rejection");
 }
 } // namespace
-int main() {
+int main() try {
     char path[] = "/tmp/devsweep-plan-XXXXXX";
     require(mkdtemp(path) != nullptr);
     auto root = fs::canonical(path);
@@ -36,9 +34,8 @@ esac
     fs::permissions(root / "go", fs::perms::owner_all);
     setenv("HOME", root.c_str(), 1);
     setenv("PATH", root.c_str(), 1);
-    LocalResources resources;
-    LocalStore store;
-    Session s(resources, store);
+    Application application;
+    auto& s = application.session();
     ScanRequest req;
     req.roots = {root / "project"};
     req.caches = true;
@@ -62,4 +59,8 @@ esac
     reject([&] { s.apply(plan.revision, {plan.revision, true}); });
     fs::remove_all(root);
     std::cout << "Wrong confirmation, stale plans, edited copies and replay checked\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
 }

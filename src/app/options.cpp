@@ -3,7 +3,7 @@
 #include "state.hpp"
 #include <charconv>
 namespace devsweep {
-Options options(int argc, char** argv, Resources& resources, StateStore& store, bool desktop) {
+Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& store, bool desktop) {
     Options o;
     int i = 1;
     auto next = [&]() -> std::string {
@@ -55,7 +55,7 @@ Options options(int argc, char** argv, Resources& resources, StateStore& store, 
             else
                 r.settings.pins.erase(path);
             persist = true;
-        } else if (arg.starts_with("-"))
+        } else if (arg.starts_with('-'))
             throw std::runtime_error("Unknown option " + arg);
         else
             r.roots.emplace_back(fs::canonical(arg));

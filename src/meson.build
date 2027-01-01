@@ -24,7 +24,9 @@ providers_dep = declare_dependency(
 )
 
 app = static_library('space_app',
+  'app/application.cpp',
   'app/discovery.cpp',
+  'app/monitoring.cpp',
   'app/options.cpp',
   'app/resources.cpp',
   'app/session.cpp',

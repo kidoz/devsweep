@@ -1,7 +1,5 @@
 #include "discovery.hpp"
-#include "inventory.hpp"
-#include "providers.hpp"
-#include "store.hpp"
+#include "registry.hpp"
 #include <algorithm>
 #include <atomic>
 #include <iterator>
@@ -22,8 +20,9 @@ void merge(Snapshot& snap, Inventory& part) {
 }
 } // namespace
 
-Snapshot LocalResources::discover(ScanRequest& req, SnapshotId id, std::stop_token stop,
+Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::stop_token& stop,
                                   const EventSink& sink) {
+    const auto& files = providers.files();
     Snapshot s;
     s.started = std::time(nullptr);
     s.generation = id;
@@ -31,15 +30,15 @@ Snapshot LocalResources::discover(ScanRequest& req, SnapshotId id, std::stop_tok
     std::set<fs::path> paths;
     std::set<std::pair<VolumeId, std::uint64_t>> identities;
     for (auto& path : req.roots)
-        paths.insert(fs::canonical(path));
+        paths.insert(files.canonical(path));
     struct Group {
         std::vector<fs::path> roots;
         std::vector<Finding> caches;
     };
     std::map<VolumeId, Group> groups;
     for (auto& path : paths) {
-        auto v = sample(path, req.settings);
-        if (!identities.emplace(v.id, identify(path, path).inode).second) continue;
+        auto v = files.sample(path, req.settings);
+        if (!identities.emplace(v.id, files.identify(path, path).inode).second) continue;
         auto& roots = groups[v.id].roots;
         if (std::any_of(roots.begin(), roots.end(), [&](auto& root) { return within(path, root); }))
             continue;
@@ -49,15 +48,13 @@ Snapshot LocalResources::discover(ScanRequest& req, SnapshotId id, std::stop_tok
         if (sink) sink({id, summary(v), 0, v});
     }
     req.roots = s.roots;
-    Tools tools{stop, req.timeout};
     std::set<fs::path> excluded;
-    if (req.caches) {
-        for (auto& row : caches(s, tools, s.roots)) {
-            excluded.insert(row.path);
-            groups[row.volume()].caches.push_back(std::move(row));
-        }
+    for (auto& row : providers.cache_roots(s, req, stop)) {
+        excluded.insert(row.path);
+        groups[row.volume()].caches.push_back(std::move(row));
     }
     std::vector<Group*> work;
+    work.reserve(groups.size());
     for (auto& [_, g] : groups)
         work.push_back(&g);
     std::atomic_size_t next{};
@@ -84,7 +81,7 @@ Snapshot LocalResources::discover(ScanRequest& req, SnapshotId id, std::stop_tok
                 if (stop.stop_requested()) return;
                 try {
                     previous = 0;
-                    auto part = devsweep::scan(root, stop, progress, excluded);
+                    auto part = files.scan(root, stop, progress, excluded);
                     std::lock_guard lock(guard);
                     visited += part.entries - previous;
                     merge(s, part);
@@ -98,7 +95,7 @@ Snapshot LocalResources::discover(ScanRequest& req, SnapshotId id, std::stop_tok
                 if (stop.stop_requested()) return;
                 try {
                     previous = 0;
-                    auto f = measure(cache.path, stop, progress, cache.kind == "Go build");
+                    auto f = files.measure(cache.path, stop, progress, cache.kind == "Go build");
                     f.id = cache.id;
                     f.owners = cache.owners;
                     f.action = cache.action;
@@ -123,30 +120,13 @@ Snapshot LocalResources::discover(ScanRequest& req, SnapshotId id, std::stop_tok
         std::jthread first(worker);
         if (work.size() > 1) worker();
     }
-    auto provider = [&](std::string name, auto query) {
-        if (stop.stop_requested()) return;
-        try {
-            query();
-        } catch (const Timeout& e) {
-            s.interrupted = true;
-            s.providers[name] = e.what();
-        } catch (const std::exception& e) {
-            s.providers[name] = e.what();
-        }
-    };
-    if (req.trust_cargo) provider("Cargo", [&] { cargo_owners(s, tools); });
-    if (req.docker) provider("Docker", [&] { docker(s, tools); });
-    if (req.temporary)
-        provider("Temporary", [&] {
-            temporary(s, state_dir() / "tmp", stop);
-            s.providers["Temporary"] = "Available";
-        });
+    providers.enrich(s, req, stop);
     for (auto& f : s.rows) {
         if (f.category == Category::Docker) continue;
         if (f.unsafe) f.evidence += " • excluded content or ownership mismatch";
         if (!s.volumes.contains(f.volume())) {
             auto p = f.category == Category::Temporary ? f.path.parent_path() : f.path;
-            s.volumes.emplace(f.volume(), sample(p, req.settings));
+            s.volumes.emplace(f.volume(), files.sample(p, req.settings));
         }
         for (auto& pin : req.settings.pins) {
             if (within(f.path, pin) || within(pin, f.path)) f.pinned = true;

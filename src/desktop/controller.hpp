@@ -8,8 +8,10 @@ class Dialog;
 } // namespace nk
 namespace devsweep {
 class Session;
+class HistoryStore;
 struct Dashboard {
     std::shared_ptr<nk::Dialog> dialog;
 };
-std::shared_ptr<Dashboard> dashboard(nk::Application&, nk::Window&, Options, Session&, StateStore&);
+std::shared_ptr<Dashboard> dashboard(nk::Application&, nk::Window&, Options, Session&, SettingsStore&,
+                                     HistoryStore&);
 } // namespace devsweep

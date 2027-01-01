@@ -20,7 +20,7 @@ void private_dir() {
     if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST)
         throw std::runtime_error("Cannot create settings directory");
     struct stat s{};
-    if (lstat(dir.c_str(), &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 0077))
+    if (lstat(dir.c_str(), &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 0077U))
         throw std::runtime_error("Expected private ~/.devsweep directory");
 }
 } // namespace
@@ -85,19 +85,25 @@ struct Database {
         if (sqlite3_prepare_v2(db, sql, -1, &statement, nullptr) != SQLITE_OK)
             throw std::runtime_error("History unavailable");
         int i = 0;
-        for (auto& v : values)
-            sqlite3_bind_text(statement, ++i, v.c_str(), -1, SQLITE_TRANSIENT);
+        // The strings outlive the statement, which is finalized before run returns.
+        for (const auto& v : values)
+            if (sqlite3_bind_text(statement, ++i, v.c_str(), -1, SQLITE_STATIC) != SQLITE_OK) {
+                sqlite3_finalize(statement);
+                throw std::runtime_error("History binding failed");
+            }
         int rc = sqlite3_step(statement);
         sqlite3_finalize(statement);
         if (rc != SQLITE_DONE && rc != SQLITE_ROW) throw std::runtime_error("History write failed");
     }
     Database() {
         private_dir();
-        if (fs::space(state_dir()).available < 128 * 1024 * 1024)
+        if (fs::space(state_dir()).available < 128ULL * 1024 * 1024)
             throw std::runtime_error("Low space, history suspended");
         try {
             if (sqlite3_open_v2((state_dir() / "history.db").c_str(), &db,
-                                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW,
+                                static_cast<int>(unsigned(SQLITE_OPEN_READWRITE) |
+                                                 unsigned(SQLITE_OPEN_CREATE) |
+                                                 unsigned(SQLITE_OPEN_NOFOLLOW)),
                                 nullptr) != SQLITE_OK)
                 throw std::runtime_error("Cannot open history");
             sqlite3_busy_timeout(db, 1000);
@@ -149,7 +155,7 @@ void LocalStore::record_volume(const Volume& v) {
     db.sample(v);
     db.run("COMMIT");
 }
-std::int64_t LocalStore::journal(const Finding& f, const Outcome& result, std::int64_t started) {
+std::int64_t LocalStore::write_receipt(const Finding& f, const Outcome& result, std::int64_t started) {
     Database db;
     if (started) {
         db.run("UPDATE receipts SET ts=?,state=?,reason=?,after=? WHERE rowid=? AND state='Started'",
@@ -164,14 +170,14 @@ std::int64_t LocalStore::journal(const Finding& f, const Outcome& result, std::i
     db.run("COMMIT");
     return started ? started : sqlite3_last_insert_rowid(db.db);
 }
-std::string LocalStore::history() {
+std::string LocalStore::read_history() {
     Database db;
     std::string text;
     auto append = [](void* ctx, int n, char** values, char**) {
         auto& s = *static_cast<std::string*>(ctx);
         for (int i = 0; i < n; ++i)
             s += display(values[i] ? values[i] : "unknown") + "  ";
-        s += "\n";
+        s += '\n';
         return 0;
     };
     if (sqlite3_exec(db.db,
@@ -189,10 +195,10 @@ void LocalStore::record_snapshot(const Snapshot&) {
 }
 void LocalStore::record_volume(const Volume&) {
 }
-std::int64_t LocalStore::journal(const Finding&, const Outcome&, std::int64_t) {
+std::int64_t LocalStore::write_receipt(const Finding&, const Outcome&, std::int64_t) {
     throw std::runtime_error("Cleanup requires SQLite history");
 }
-std::string LocalStore::history() {
+std::string LocalStore::read_history() {
     return "SQLite history disabled";
 }
 #endif

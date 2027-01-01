@@ -1,6 +1,4 @@
-#include "session.hpp"
-#include "discovery.hpp"
-#include "store.hpp"
+#include "application.hpp"
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -9,13 +7,12 @@ using namespace devsweep;
 void require(bool ok) {
     if (!ok) throw std::runtime_error("session assertion failed");
 }
-int main() {
+int main() try {
     char path[] = "/tmp/devsweep-tests-XXXXXX";
     require(mkdtemp(path) != nullptr);
     setenv("HOME", path, 1);
-    LocalResources resources;
-    LocalStore store;
-    Session s(resources, store);
+    Application application;
+    auto& s = application.session();
     ScanRequest req;
     req.roots = {path};
     auto first = s.scan(req);
@@ -34,11 +31,15 @@ int main() {
     require(s.scan(req).changes == 1);
     std::stop_source monitor;
     int samples = 0;
-    s.monitor({req.roots}, monitor.get_token(), [&](Event e) {
+    s.monitor({req.roots}, monitor.get_token(), [&](const Event& e) {
         if (e.sample) ++samples;
         monitor.request_stop();
     });
     require(samples == 1);
     fs::remove_all(path);
     std::cout << "Cancellation, change tracking and monitoring passed\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
 }

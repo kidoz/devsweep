@@ -2,11 +2,24 @@
 #include "core.hpp"
 
 namespace devsweep {
-class Resources;
-class StateStore;
+class InventoryService;
+class CleanupService;
+class MonitoringService;
+class SettingsStore;
+class HistoryStore;
+class CleanupJournal;
+
+struct SessionServices {
+    InventoryService& inventory;
+    CleanupService& cleanup;
+    MonitoringService& monitoring;
+    SettingsStore& settings;
+    HistoryStore& history;
+    CleanupJournal& journal;
+};
+
 class Session {
-    Resources& resources;
-    StateStore& store;
+    SessionServices services;
     using Clock = std::chrono::steady_clock;
     std::function<Clock::time_point()> now;
     ScanRequest request;
@@ -17,14 +30,14 @@ class Session {
     PlanId revision{};
 
   public:
-    // The caller owns both dependencies for the lifetime of this session.
-    Session(Resources&, StateStore&, std::function<Clock::time_point()> now = Clock::now);
+    // The caller owns the services for the lifetime of this session.
+    explicit Session(SessionServices, std::function<Clock::time_point()> now = Clock::now);
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
     const Snapshot& snapshot() const { return current; }
-    Snapshot scan(ScanRequest, std::stop_token = {}, EventSink = {});
-    Plan preview(SnapshotId, std::span<const ResourceId>, const Policy&, std::stop_token = {});
-    Receipt apply(PlanId, Confirmation, std::stop_token = {}, EventSink = {});
-    void monitor(MonitorOptions, std::stop_token, EventSink);
+    Snapshot scan(ScanRequest, const std::stop_token& = {}, const EventSink& = {});
+    Plan preview(SnapshotId, std::span<const ResourceId>, const Policy&, const std::stop_token& = {});
+    Receipt apply(PlanId, Confirmation, const std::stop_token& = {}, const EventSink& = {});
+    void monitor(const MonitorOptions&, const std::stop_token&, const EventSink&);
 };
 } // namespace devsweep

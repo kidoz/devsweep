@@ -7,15 +7,24 @@ struct Verification {
     std::string detail;
 };
 
-// The monitor may sample a volume concurrently with discovery or cleanup.
-class Resources {
+class VolumeSampler {
   public:
-    virtual ~Resources() = default;
+    virtual ~VolumeSampler() = default;
     virtual Volume volume(const fs::path&) = 0;
+};
+
+class InventoryService {
+  public:
+    virtual ~InventoryService() = default;
     // Normalize roots in the request for subsequent cleanup revalidation.
-    virtual Snapshot discover(ScanRequest&, SnapshotId, std::stop_token, const EventSink&) = 0;
-    virtual PlanItem prepare(const Finding&, const ScanRequest&, std::stop_token, Policy) = 0;
-    virtual void execute(const PlanItem&, std::stop_token, std::chrono::milliseconds timeout) = 0;
+    virtual Snapshot discover(ScanRequest&, SnapshotId, const std::stop_token&, const EventSink&) = 0;
+};
+
+class CleanupService {
+  public:
+    virtual ~CleanupService() = default;
+    virtual PlanItem prepare(const Finding&, const ScanRequest&, const std::stop_token&, Policy) = 0;
+    virtual void execute(const PlanItem&, const std::stop_token&, std::chrono::milliseconds timeout) = 0;
     virtual Bytes available(const Finding&) = 0;
     virtual Verification verify(const Finding&, std::chrono::milliseconds timeout) = 0;
 };

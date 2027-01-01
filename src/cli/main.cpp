@@ -1,7 +1,4 @@
-#include "discovery.hpp"
-#include "options.hpp"
-#include "session.hpp"
-#include "store.hpp"
+#include "application.hpp"
 #include <algorithm>
 #include <atomic>
 #include <csignal>
@@ -55,17 +52,16 @@ void render(const Snapshot& s, const Options& options) {
 } // namespace
 int main(int argc, char** argv) {
     try {
-        LocalResources resources;
-        LocalStore store;
-        auto o = options(argc, argv, resources, store);
-        Session session(resources, store);
+        Application application;
+        auto o = application.parse(argc, argv);
+        auto& session = application.session();
         if (o.command == "history") {
-            std::cout << store.history() << '\n';
+            std::cout << application.history().read_history() << '\n';
             return 0;
         }
         std::signal(SIGINT, [](int) { interrupted = true; });
         std::stop_source source;
-        std::jthread watch([&](std::stop_token token) {
+        std::jthread watch([&](const std::stop_token& token) {
             while (!token.stop_requested() && !interrupted)
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             if (interrupted) source.request_stop();
@@ -77,11 +73,12 @@ int main(int argc, char** argv) {
                     e.sample->target = o.request.settings.targets.contains(e.sample->id)
                                            ? o.request.settings.targets.at(e.sample->id)
                                            : 50 * GiB;
-                std::cout << e.message << " " << (e.sample ? summary(*e.sample) : "") << std::endl;
+                std::cout << e.message << " " << (e.sample ? summary(*e.sample) : "") << '\n'
+                          << std::flush;
             });
             return 0;
         }
-        auto progress = [&](Event e) {
+        auto progress = [&](const Event& e) {
             if (o.progress) std::cerr << e.message << " " << e.entries << '\n';
         };
         auto snap = session.scan(o.request, stop, progress);

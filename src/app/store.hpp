@@ -3,14 +3,14 @@
 
 namespace devsweep {
 fs::path state_dir();
-class LocalStore final : public StateStore {
+class LocalStore final : public SettingsStore, public HistoryStore, public CleanupJournal {
   public:
     Settings load_settings() override;
     void save_settings(const Settings&) override;
-    std::string history() override;
+    std::string read_history() override;
     void record_snapshot(const Snapshot&) override;
     void record_volume(const Volume&) override;
-    std::int64_t journal(const Finding&, const Outcome&, std::int64_t started) override;
+    std::int64_t write_receipt(const Finding&, const Outcome&, std::int64_t started) override;
 };
 
 class CleanupLock {

@@ -2,8 +2,8 @@
 #include "core.hpp"
 
 namespace devsweep {
-class Resources;
-class StateStore;
+class VolumeSampler;
+class SettingsStore;
 struct Options {
     std::string command;
     ScanRequest request;
@@ -11,5 +11,5 @@ struct Options {
     std::vector<std::string> selections;
     bool old_only{}, progress{};
 };
-Options options(int argc, char** argv, Resources&, StateStore&, bool desktop = false);
+Options options(int argc, char** argv, VolumeSampler&, SettingsStore&, bool desktop = false);
 } // namespace devsweep

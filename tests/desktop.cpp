@@ -1,7 +1,5 @@
+#include "application.hpp"
 #include "controller.hpp"
-#include "discovery.hpp"
-#include "session.hpp"
-#include "store.hpp"
 #include <fstream>
 #include <iostream>
 #include <nk/model/abstract_list_model.h>
@@ -19,6 +17,7 @@
 using namespace devsweep;
 namespace {
 template <class T> T* find(nk::Widget* widget, std::string_view label = {}) {
+    if (!widget) return nullptr;
     if (auto match = dynamic_cast<T*>(widget)) {
         if constexpr (std::is_same_v<T, nk::Button>) {
             if (match->label() == label) return match;
@@ -33,7 +32,7 @@ void require(bool ok, std::source_location loc = std::source_location::current()
     if (!ok) throw std::runtime_error("Dashboard check failed at " + std::to_string(loc.line()));
 }
 } // namespace
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     char path[] = "/tmp/devsweep-dashboard-XXXXXX";
     require(mkdtemp(path) != nullptr);
     auto root = fs::canonical(path);
@@ -58,10 +57,10 @@ esac
     Options opts;
     opts.request.roots = {root / "project"};
     opts.request.caches = true;
-    LocalResources resources;
-    LocalStore store;
-    Session session(resources, store);
-    auto dashboard_owner = dashboard(app, window, opts, session, store);
+    Application application;
+    auto& session = application.session();
+    auto dashboard_owner =
+        dashboard(app, window, opts, session, application.settings(), application.history());
     window.present();
     auto click = [&](std::string_view label) {
         auto* b = find<nk::Button>(window.child(), label);
@@ -123,4 +122,7 @@ esac
     dashboard_owner.reset();
     fs::remove_all(root);
     return result;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
 }
