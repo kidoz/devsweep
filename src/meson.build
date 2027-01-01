@@ -1,0 +1,48 @@
+core = static_library('space_core', 'core/core.cpp')
+core_dep = declare_dependency(
+  link_with : core,
+  include_directories : include_directories('core'),
+)
+
+providers = static_library('space_providers',
+  'providers/actions.cpp',
+  'providers/caches.cpp',
+  'providers/cargo.cpp',
+  'providers/docker.cpp',
+  'providers/inventory.cpp',
+  'providers/process.cpp',
+  'providers/temporary.cpp',
+  'providers/tool_json.cpp',
+  dependencies : [core_dep, json, threads],
+)
+providers_dep = declare_dependency(
+  link_with : providers,
+  include_directories : include_directories('providers'),
+  dependencies : core_dep,
+)
+
+app = static_library('space_app',
+  'app/discovery.cpp',
+  'app/options.cpp',
+  'app/resources.cpp',
+  'app/session.cpp',
+  'app/store.cpp',
+  dependencies : [providers_dep, threads, sqlite],
+  cpp_args : sqlite.found() ? ['-DHAVE_SQLITE'] : [],
+)
+space_app_dep = declare_dependency(
+  link_with : app,
+  include_directories : include_directories('app'),
+  dependencies : [core_dep, threads],
+)
+
+if nk.found()
+  controller = static_library('desktop_controller', 'desktop/session_controller.cpp',
+    dependencies : [space_app_dep, nk],
+  )
+  controller_dep = declare_dependency(
+    link_with : controller,
+    include_directories : include_directories('desktop'),
+    dependencies : [space_app_dep, nk],
+  )
+endif
