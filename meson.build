@@ -14,8 +14,7 @@ sqlite = dependency('sqlite3', version : '>=3.31', required : get_option('histor
                     fallback : 'sqlite3',
                     default_options : ['warning_level=1', 'default_library=static', 'all-extensions=disabled'])
 nk = dependency('nodalkit', version : '==0.9.1', required : get_option('desktop'),
-                fallback : ['nodalkit', 'nk_dep'],
-                default_options : ['trading_feed=disabled'])
+                fallback : ['nodalkit', 'nk_dep'])
 
 subdir('src')
 

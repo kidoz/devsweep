@@ -13,7 +13,7 @@ Start with a project folder and inspect the results. Only enable Cargo metadata 
 
 ## Build and verify
 
-Use macOS or Linux with C and C++20 compilers, Meson 1.1 or newer, Ninja, pkg-config and Python 3 for the tests. The desktop requires Meson 1.11 or newer and Git or `patch` to apply the NodalKit build patch. Git and a Cargo installation with verbose dry-run support enable the disposable Cargo integration test.
+Use macOS or Linux with C and C++20 compilers, Meson 1.1 or newer, Ninja, pkg-config and Python 3 for the tests. The desktop requires Meson 1.11 or newer. Git and a Cargo installation with verbose dry-run support enable the disposable Cargo integration test.
 
 Meson fetches and verifies pinned sources from [subprojects/](subprojects/) on first setup. It builds json-c 0.18 and SQLite 3.54.1 as static libraries and NodalKit 0.9.1 as a shared library. NodalKit builds only its library as a Meson subproject, so the desktop build skips its examples, tests, tools and Catch2 dependency. The desktop uses this wrapped library directly, so no separate SDK installation is needed. Platform dependencies still come from the OS, including the Wayland and font development packages for a Linux desktop.
 
