@@ -470,6 +470,11 @@ class LuaRules final : public InventoryRules {
         // Root detect, test and report at slots 1, 2 and 3.
         lua_remove(l, 3);
         lua_remove(l, 2);
+        // Directory and parameter tables usually die after one call.
+        // Allow two live heaps of allocation between minor collections,
+        // always subject to the allocator's hard limit.
+        lua_gc(l, LUA_GCPARAM, LUA_GCPMINORMUL, 200);
+        lua_gc(l, LUA_GCGEN);
     }
 
     Bytes peak_bytes() const override { return budget.peak; }

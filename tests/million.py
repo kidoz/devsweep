@@ -46,7 +46,7 @@ def populate(root, millions, mixed=False):
                 os.close(directory)
 
 
-def verify(cli, root, home, millions, background, mixed=False):
+def verify(cli, root, home, millions, background, mixed=False, baseline=None):
     env = dict(os.environ, HOME=str(home))
     command = [cli, "scan", root, "--progress"]
     if background:
@@ -90,12 +90,25 @@ def verify(cli, root, home, millions, background, mixed=False):
         f"peak RSS {mib:.1f} MiB, cancellation {cancel_ms:.1f} ms"
     )
     assert mib < 128
+    if baseline:
+        reference = json.loads(
+            subprocess.check_output(
+                [baseline, "scan", root, "--json"], env=env, timeout=600
+            )
+        )
+        for field in ("started", "finished", "volumes"):
+            reference.pop(field)
+            report.pop(field)
+        if reference != report:
+            raise AssertionError("Inventory differs from the baseline")
+        print("Baseline inventory matched")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
     parser.add_argument("--millions", type=int, choices=range(1, 11), default=1)
+    parser.add_argument("--baseline", type=Path, help="Compare against a previous CLI")
     parser.add_argument("--background", action="store_true")
     parser.add_argument(
         "--mixed",
@@ -108,7 +121,13 @@ def main():
         root.mkdir()
         populate(root, args.millions, args.mixed)
         verify(
-            args.cli.absolute(), root, tmp, args.millions, args.background, args.mixed
+            args.cli.absolute(),
+            root,
+            tmp,
+            args.millions,
+            args.background,
+            args.mixed,
+            args.baseline.absolute() if args.baseline else None,
         )
 
 

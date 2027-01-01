@@ -154,9 +154,10 @@ struct ScanLimits {
     unsigned lua_kib{1024};
     unsigned cache_dirs{};
     bool adaptive{}, background{};
-    unsigned rate_for(double load_per_cpu) const {
-        if (!adaptive || load_per_cpu < 0.75) return entries_per_second;
-        const unsigned cap = load_per_cpu >= 1.0 ? 5000 : 20000;
+    unsigned rate_for(double load_per_cpu, bool cpu_pressure = false, bool io_pressure = false) const {
+        if (!adaptive || (load_per_cpu < 0.75 && !cpu_pressure && !io_pressure))
+            return entries_per_second;
+        const unsigned cap = load_per_cpu >= 1.0 || io_pressure ? 5000 : 20000;
         return entries_per_second && entries_per_second < cap ? entries_per_second : cap;
     }
     bool operator==(const ScanLimits&) const = default;
@@ -207,7 +208,8 @@ struct NodeEvidence {
 };
 using NodeIndex = std::map<fs::path, NodeEvidence>;
 struct ScanStats {
-    size_t directory_hints{}, reused_entries{}, manifest_hits{}, rule_hits{}, lazy_rules{};
+    size_t directory_hints{}, source_files{}, reused_entries{}, manifest_hits{}, rule_hits{},
+        lazy_rules{};
     double scan_ms{}, history_ms{};
     Bytes peak_rss{};
     bool background{};

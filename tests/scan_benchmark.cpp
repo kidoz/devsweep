@@ -131,6 +131,30 @@ int main() try {
             refresh.push_back(incremental);
         }
     }
+#ifdef TEST_SQLITE
+    // Select the contents without the parent package marker. These same
+    // regular files now contribute only to discovery, with no preview rows.
+    auto source = req;
+    source.roots = {modules};
+    Application seed;
+    auto initial = seed.session().scan_shared(source);
+    check(initial->rows.empty() && initial->entries == size_t(branches) * (files + 1), "source fixture");
+    std::vector<double> indexed, manual;
+    for (int i = 0; i < 8; ++i) {
+        Application reopened;
+        auto startup = reopened.session().scan_shared(source);
+        auto complete = reopened.session().scan_shared(source);
+        check(!startup->errors && !complete->errors && startup->rows.empty() && complete->rows.empty() &&
+                  startup->entries == initial->entries && complete->entries == initial->entries &&
+                  !complete->stats.source_files &&
+                  startup->stats.source_files == size_t(branches) * files,
+              "indexed source coverage");
+        if (i) {
+            indexed.push_back(startup->stats.scan_ms);
+            manual.push_back(complete->stats.scan_ms);
+        }
+    }
+#endif
     req.limits.entries_per_second = 1;
     std::stop_source stop;
     Clock::time_point requested;
@@ -151,6 +175,9 @@ int main() try {
               << " auto_ms=" << normal << " history_ms=" << median(commits) << " key_bytes=" << bytes
               << " absolute_key_bytes=" << bytes + index.size() * (root.native().size() + 1);
     if (!preview.empty()) std::cout << " preview_ms=" << median(preview);
+#ifdef TEST_SQLITE
+    std::cout << " source_full_ms=" << median(manual) << " source_restart_ms=" << median(indexed);
+#endif
     std::cout << '\n';
     check(cancelled->interrupted && delay < 250, "cancellation exceeded 250 ms");
     if (repeated > 0.30 * baseline)

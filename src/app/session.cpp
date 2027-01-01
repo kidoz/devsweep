@@ -59,7 +59,7 @@ std::shared_ptr<const Snapshot> Session::scan_shared(ScanRequest req, const std:
             hint.manifests = &preview->node_evidence;
             hint.wide = &preview->wide_directories;
             hint.restart = &preview->restart;
-            if (sink) sink({0, "Cached inventory", 0, {}, preview});
+            if (sink && !preview->rows.empty()) sink({0, "Cached inventory", 0, {}, preview});
         }
     }
     auto published = std::make_shared<Snapshot>(

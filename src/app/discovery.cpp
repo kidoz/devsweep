@@ -15,6 +15,7 @@
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #else
+#include "pressure.hpp"
 #include <linux/ioprio.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -155,8 +156,13 @@ class ScanPacer {
             if (now >= sample_at) {
                 double load{};
                 if (getloadavg(&load, 1) != 1) load = 0;
-                adaptive_rate =
-                    limits.rate_for(load / std::max(1U, std::thread::hardware_concurrency()));
+                auto per_cpu = load / std::max(1U, std::thread::hardware_concurrency());
+#ifdef __linux__
+                auto pressure = Pressure::sample();
+                adaptive_rate = limits.rate_for(per_cpu, pressure.cpu, pressure.io);
+#else
+                adaptive_rate = limits.rate_for(per_cpu);
+#endif
                 sample_at = now + 1s;
             }
             rate = adaptive_rate;
@@ -438,6 +444,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                         s.reused_directories += branches.hits;
                         s.stats.reused_entries += branches.reused_entries;
                         s.stats.directory_hints += branches.hint_hits;
+                        s.stats.source_files += branches.source_files;
                         s.stats.manifest_hits += manifests.hits;
                         s.node_evidence.merge(manifests.updates);
                         reused_branches.merge(branches.reused);

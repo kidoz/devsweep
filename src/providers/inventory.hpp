@@ -10,7 +10,7 @@ struct BranchRefresh {
     std::set<fs::path> changes;
     DirectoryIndex next;
     std::set<fs::path> reused;
-    size_t hits{}, reused_entries{}, hint_hits{};
+    size_t hits{}, reused_entries{}, hint_hits{}, source_files{};
     const DirectoryHints* wide{};
     bool restarting{};
 };

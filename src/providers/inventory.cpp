@@ -6,6 +6,9 @@
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
+#ifdef __linux__
+#include <fstream>
+#endif
 #include <memory>
 #include <set>
 #include <sstream>
@@ -265,6 +268,30 @@ void record(uid_t uid, Finding& row, const struct stat& st, std::string_view nam
     row.allocated += blocks;
     row.logical += st.st_size;
 }
+#ifdef __linux__
+// A regular directory entry can hide a file bind mount. Keep metadata reads
+// when the root contains a mount or the mount list cannot be interpreted.
+bool no_nested_mounts(const fs::path& root) {
+    std::ifstream mounts("/proc/self/mountinfo");
+    std::string line;
+    bool seen = false;
+    while (std::getline(mounts, line)) {
+        auto fields = std::string_view(line);
+        for (int i = 0; i < 4; ++i) {
+            auto space = fields.find(' ');
+            if (space == fields.npos) return false;
+            fields.remove_prefix(space + 1);
+        }
+        auto end = fields.find(' ');
+        if (end == fields.npos) return false;
+        auto path = fields.substr(0, end);
+        if (!path.starts_with('/') || path.find('\\') != path.npos) return false;
+        if (path != root.native() && within(path, root)) return false;
+        seen = true;
+    }
+    return seen && mounts.eof();
+}
+#endif
 struct Walker {
     Inventory result;
     DirectoryId root;
@@ -277,6 +304,9 @@ struct Walker {
     const uid_t uid = geteuid();
     DirectoryReader reader{};
     bool linked{};
+#ifdef __linux__
+    std::optional<bool> unmounted{};
+#endif
     size_t visited{};
     size_t next_report{control.report_batch};
 
@@ -418,6 +448,63 @@ struct Walker {
         summary.mounts = result.mounts_skipped - summary.mounts;
     }
 
+    // A flat source directory contributes only an entry count. Check every
+    // name and type on this walk, even when a previous scan supplied the read hint.
+    // Nothing is published until we know the directory is not an output.
+    bool source_leaf(DirectoryState& frame, const Markers& parent, const fs::path& cargo) {
+        if (frame.active || frame.candidate || force || rules || control.pace ||
+            (control.branches && !frame.cursor.wide))
+            return false;
+#ifdef __APPLE__
+        if (!frame.cursor.wide && frame.here.status.st_size < 384) return false;
+#else
+        if (frame.here.status.st_nlink > 2) return false;
+#endif
+        Markers markers;
+        if (!markers.classify(frame.path, parent, !cargo.empty()).empty()) return false;
+        auto* dir = frame.dir.get();
+        size_t count = 0;
+        while (!stop.stop_requested()) {
+            errno = 0;
+            auto* entry = readdir(dir);
+            if (!entry) {
+                if (errno || markers.cargo ||
+                    !markers.classify(frame.path, parent, !cargo.empty()).empty())
+                    break;
+                if (!count) return true;
+                if (faccessat(dirfd(dir), ".", X_OK, AT_EACCESS)) break;
+#ifdef __linux__
+                if (!unmounted) unmounted = no_nested_mounts(root.root);
+                if (!*unmounted) break;
+#endif
+                result.entries += count;
+                visited += count;
+                if (visited >= next_report) {
+                    next_report = visited + control.report_batch;
+                    if (control.report) control.report(visited);
+                }
+                if (frame.summary) frame.summary->regular_files = count;
+                if (control.branches) control.branches->source_files += count;
+                return true;
+            }
+            std::string_view name(entry->d_name);
+            if (name == "." || name == "..") continue;
+            // Bound speculative work before regular progress reporting resumes.
+            if (count >= 65536 || entry->d_type != DT_REG || name == ".git" || name == ".hg" ||
+                name == ".svn")
+                break;
+            markers.file(name);
+            ++count;
+        }
+        rewinddir(dir);
+#ifdef __APPLE__
+        // Bulk reads use the underlying descriptor, so reset its offset too.
+        if (lseek(dirfd(dir), 0, SEEK_SET) < 0)
+            frame.cursor.mode = DirectoryReader::Cursor::Mode::Single;
+#endif
+        return false;
+    }
+
     void start(DirectoryState& frame, const Markers& parent, const fs::path& cargo) {
         const auto& path = frame.path;
         const auto& here = frame.here;
@@ -435,6 +522,10 @@ struct Walker {
         frame.first_row = result.rows.size();
         frame.before = result.errors;
         frame.skipped = result.links_skipped;
+        if (source_leaf(frame, parent, cargo)) {
+            frame.done = true;
+            return;
+        }
         if (!active) record(uid, frame.local, here.status, ".");
         if (parent.cargo && path.filename() == "target")
             frame.next = path.parent_path();

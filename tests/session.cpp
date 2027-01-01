@@ -17,10 +17,14 @@ int main() try {
     Application application;
     ScanLimits limits;
     require(!limits.rate_for(2));
+    require(!limits.rate_for(0.1, true, true));
     limits.adaptive = true;
+    require(limits.rate_for(0.1, true, false) == 20000 && limits.rate_for(0.1, false, true) == 5000 &&
+            limits.rate_for(0.8, true, true) == 5000);
     require(!limits.rate_for(0.74) && limits.rate_for(0.75) == 20000 && limits.rate_for(1) == 5000 &&
             !limits.rate_for(0.2));
     limits.entries_per_second = 100;
+    require(limits.rate_for(0.2, true, true) == 100);
     require(limits.rate_for(2) == 100 && limits.rate_for(0.1) == 100);
     char program[] = "devsweep-desktop", cache[] = "--scan-cache-dirs", limit[] = "65536";
     char* args[] = {program, cache, limit};

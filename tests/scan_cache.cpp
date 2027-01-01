@@ -78,6 +78,48 @@ int main() try {
                 sql(std::string("DROP TRIGGER audit_") + table + op);
         require(sqlite3_close(db) == SQLITE_OK);
     }
+    // Source-only roots have no preview rows. Reopen with an empty
+    // session and validate an indexed leaf against its current listing.
+    {
+        auto source = fixture.home / "source";
+        auto leaf = source / "node_modules";
+        fs::create_directories(leaf);
+        for (int i = 0; i < 80; ++i)
+            std::ofstream(leaf / std::to_string(i)) << "x";
+        auto scan = req;
+        scan.roots = {source};
+        Application seed;
+        auto initial = seed.session().scan_shared(scan);
+        require(initial->rows.empty() && initial->entries == 81 && !initial->stats.source_files);
+        std::ofstream(leaf / "new") << "ab";
+        bool shown = false;
+        Application reopened;
+        auto listed = reopened.session().scan_shared(scan, {}, [&](const Event& e) {
+            if (e.cached) shown = true;
+        });
+        require(!shown && !listed->errors && listed->rows.empty() && listed->entries == 82);
+        require(listed->stats.directory_hints == 1 && listed->stats.source_files == 81);
+        // Same inode, new parent marker. All file sizes must now be measured.
+        std::ofstream(source / "package.json") << "{}";
+        Application promoted;
+        auto output = promoted.session().scan_shared(scan);
+        require(!output->stats.source_files && output->rows.size() == 1 &&
+                output->rows.front().logical == 82 && output->entries == 83);
+        fs::remove(source / "package.json");
+        fs::create_symlink("new", leaf / "link");
+        Application links;
+        auto symlink = links.session().scan_shared(scan);
+        require(!symlink->stats.source_files && symlink->links_skipped == 1 && symlink->entries == 83 &&
+                symlink->rows.empty());
+        fs::remove(leaf / "link");
+        fs::create_directories(leaf / "node_modules");
+        std::ofstream(leaf / "package.json") << "{}";
+        std::ofstream(leaf / "node_modules/payload") << "nested";
+        Application nested;
+        auto child = nested.session().scan_shared(scan);
+        require(!child->errors && child->rows.size() == 1 && child->rows.front().logical == 6 &&
+                child->entries == 85);
+    }
     auto different = req;
     different.limits.cache_dirs = 2;
     require(!history.cached_inventory(different, {}));

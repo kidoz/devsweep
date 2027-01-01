@@ -16,8 +16,8 @@
 #include <sys/attr.h>
 #include <sys/vnode.h>
 #else
+#include "pressure.hpp"
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <linux/stat.h>
@@ -58,30 +58,10 @@ struct OpenDirectoryInfo {
 };
 
 #ifdef __linux__
-// Linux pressure stall information reports the share of time that
-// runnable work had to wait for CPU or storage, in percent.
-inline bool pressured(std::string_view line, double threshold) {
-    constexpr std::string_view prefix = "some avg10=";
-    if (!line.starts_with(prefix)) return false;
-    double average{};
-    auto [end, error] = std::from_chars(line.data() + prefix.size(), line.data() + line.size(), average);
-    return error == std::errc{} && end != line.data() + line.size() && *end == ' ' &&
-           average >= threshold;
-}
-
 class WorkerCapacity {
     using Clock = std::chrono::steady_clock;
     Clock::time_point next{};
     bool available{};
-
-    static bool busy(const char* path, double threshold) {
-        int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return false;
-        std::array<char, 96> line;
-        auto bytes = ::read(fd, line.data(), line.size());
-        close(fd);
-        return bytes > 0 && pressured({line.data(), size_t(bytes)}, threshold);
-    }
 
   public:
     bool spare() {
@@ -89,8 +69,9 @@ class WorkerCapacity {
         if (now >= next) {
             next = now + std::chrono::seconds(1);
             cpu_set_t cpus{};
+            auto pressure = Pressure::sample();
             available = (sched_getaffinity(0, sizeof(cpus), &cpus) || CPU_COUNT(&cpus) > 1) &&
-                        !busy("/proc/pressure/cpu", 20) && !busy("/proc/pressure/io", 10);
+                        !pressure.cpu && !pressure.io;
         }
         return available;
     }

@@ -570,7 +570,8 @@ std::shared_ptr<const Snapshot> LocalStore::cached_inventory(const ScanRequest& 
                                                    nullptr, nullptr, nullptr) == SQLITE_OK;
         std::string sql = "SELECT s.ts,f.path,f.kind,f.allocated";
         if (nodes) sql += ",n.stamp,n.flags";
-        sql += " FROM inventory_cache c JOIN scans s ON s.id=c.scan JOIN findings f ON f.scan=s.id ";
+        sql +=
+            " FROM inventory_cache c JOIN scans s ON s.id=c.scan LEFT JOIN findings f ON f.scan=s.id ";
         if (nodes)
             sql += "LEFT JOIN node_cache n ON n.path=f.path AND n.ts>=strftime('%s','now','-30 days') ";
         sql += "WHERE c.root=? AND c.device=? AND c.inode=? AND s.errors=0 AND "
@@ -598,6 +599,8 @@ std::shared_ptr<const Snapshot> LocalStore::cached_inventory(const ScanRequest& 
         while ((rc = sqlite3_step(query)) == SQLITE_ROW) {
             if (stop.stop_requested() || result->rows.size() >= limit) return {};
             result->finished = sqlite3_column_int64(query, 0);
+            // A complete walk with no matches can still have useful directory hints.
+            if (sqlite3_column_type(query, 1) == SQLITE_NULL) continue;
             auto& row = result->rows.emplace_back();
             row.path = column(1);
             row.kind = column(2);
@@ -615,7 +618,7 @@ std::shared_ptr<const Snapshot> LocalStore::cached_inventory(const ScanRequest& 
                                                   NodeEvidence{std::move(stamp), unsigned(flags)});
             }
         }
-        if (rc != SQLITE_DONE || result->rows.empty() || stop.stop_requested()) return {};
+        if (rc != SQLITE_DONE || !result->finished || stop.stop_requested()) return {};
         // Old databases lack this optional table. These relative keys are
         // compared only with names found by the walker, never opened.
         stmt.reset();
@@ -676,6 +679,7 @@ std::shared_ptr<const Snapshot> LocalStore::cached_inventory(const ScanRequest& 
             if (rc == SQLITE_DONE && total >= restart_min_entries) result->restart = std::move(saved);
         }
 #endif
+        if (result->rows.empty() && result->wide_directories.empty()) return {};
         return result;
     } catch (const std::exception&) {
         // A missing, old, busy or inaccessible cache never blocks live discovery.
