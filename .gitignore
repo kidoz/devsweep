@@ -1,0 +1,31 @@
+# Local agent standards framework files
+/.agents/
+/.codex/
+/ai-agents-standards-v*/
+/.ai-standard-install.json
+/.mcp.json
+/AGENTS.md
+/ARCHITECTURE.md
+
+# IDE / agent tooling
+/.jetaprog/
+/.idea/
+/.vscode/
+
+# Meson build directories and packaging output
+/out/
+/ui/
+/build/
+/builddir/
+/minimal/
+/artifacts/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
