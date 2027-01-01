@@ -1,5 +1,6 @@
 #pragma once
 #include "core.hpp"
+#include <memory>
 
 namespace devsweep {
 class InventoryService;
@@ -23,7 +24,7 @@ class Session {
     using Clock = std::chrono::steady_clock;
     std::function<Clock::time_point()> now;
     ScanRequest request;
-    Snapshot current;
+    std::shared_ptr<const Snapshot> current = std::make_shared<Snapshot>();
     std::optional<Plan> authoritative;
     Policy policy;
     SnapshotId generation{};
@@ -34,7 +35,9 @@ class Session {
     explicit Session(SessionServices, std::function<Clock::time_point()> now = Clock::now);
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
-    const Snapshot& snapshot() const { return current; }
+    const Snapshot& snapshot() const { return *current; }
+    std::shared_ptr<const Snapshot> scan_shared(ScanRequest, const std::stop_token& = {},
+                                                const EventSink& = {}, std::set<fs::path> dirty = {});
     Snapshot scan(ScanRequest, const std::stop_token& = {}, const EventSink& = {});
     Plan preview(SnapshotId, std::span<const ResourceId>, const Policy&, const std::stop_token& = {});
     Receipt apply(PlanId, Confirmation, const std::stop_token& = {}, const EventSink& = {});

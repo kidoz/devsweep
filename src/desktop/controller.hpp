@@ -20,6 +20,7 @@ struct DashboardServices {
     Diagnostics& diagnostics;
     RuleService& rules;
     ChangeFactory watch = native_changes;
+    ChangeFactory watch_rules = rule_changes;
     std::function<std::chrono::steady_clock::time_point()> now = std::chrono::steady_clock::now;
     std::function<void(nk::Dialog&, nk::Window&)> present = present_review;
 };

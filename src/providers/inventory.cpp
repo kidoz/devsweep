@@ -1,13 +1,11 @@
 #include "inventory.hpp"
+#include "directory_reader.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
 #include <memory>
-#ifdef __linux__
-#include <linux/stat.h>
-#endif
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -182,7 +180,8 @@ void describe(Finding& row, const Markers& self, const Markers& parent, const fs
 
 // Fingerprints cover names and metadata, including directory changes. Execution
 // additionally compares the provider's exact scope and physical identities.
-void record(Finding& row, const struct stat& st, std::string_view name, bool in_scope = true) {
+void record(uid_t uid, Finding& row, const struct stat& st, std::string_view name,
+            bool in_scope = true) {
 #ifdef __APPLE__
     auto time = st.st_mtimespec, change = st.st_ctimespec;
 #else
@@ -195,7 +194,7 @@ void record(Finding& row, const struct stat& st, std::string_view name, bool in_
         h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
     row.fingerprint += h;
     ++row.entries;
-    if (st.st_uid != geteuid()) row.unsafe = true;
+    if (st.st_uid != uid) row.unsafe = true;
     if (!S_ISREG(st.st_mode)) return;
     Bytes blocks = Bytes(st.st_blocks) * 512;
     if (st.st_nlink > 1) {
@@ -210,18 +209,6 @@ void record(Finding& row, const struct stat& st, std::string_view name, bool in_
     row.allocated += blocks;
     row.logical += st.st_size;
 }
-bool different_mount(DIR* parent, int child) {
-#if defined(__linux__) && defined(STATX_MNT_ID)
-    struct statx a{}, b{};
-    if (statx(dirfd(parent), "", AT_EMPTY_PATH, STATX_MNT_ID, &a) == 0 &&
-        statx(child, "", AT_EMPTY_PATH, STATX_MNT_ID, &b) == 0)
-        return a.stx_mnt_id != b.stx_mnt_id;
-#else
-    (void)parent;
-    (void)child;
-#endif
-    return false;
-}
 struct Walker {
     Inventory result;
     DirectoryId root;
@@ -231,6 +218,8 @@ struct Walker {
     const std::set<fs::path>& excluded;
     bool force, go_build;
     RuleSet* rules;
+    const uid_t uid = geteuid();
+    DirectoryReader reader{};
 
     // go clean -cache preserves e.g. README and the trim timestamp.
     bool in_scope(std::string_view name, bool root_level) const {
@@ -244,38 +233,101 @@ struct Walker {
         if (result.issues.size() < 32)
             result.issues.push_back("Cannot fully inspect " + display(path.string()));
     }
-    void walk(DIR* dir, const fs::path& path, const Markers& parent, const fs::path& cargo,
-              Finding* active, bool included = true, Finding* candidate = nullptr) {
+    void classify(const fs::path& path, const OpenDirectoryInfo& here, const Markers& markers,
+                  const Markers& parent, const fs::path& cargo, Finding& local, bool allow_custom) {
+        if (markers.cargo) result.manifests.push_back(path);
+        local.kind = force ? "Measured" : markers.classify(path, parent, !cargo.empty());
+        if (rules && allow_custom && local.kind.empty() && path != root.root) {
+            auto match = rules->detect(path.filename().native(), markers.custom, parent.custom);
+            if (!match.label.empty()) {
+                local.custom = true;
+                local.plugin = std::move(match.plugin);
+                local.kind = "Lua: " + match.label;
+                local.owners = {path.parent_path()};
+                local.evidence =
+                    "Custom inventory rule • " + local.kind + " • " + display(match.file.string());
+                if (local.plugin) {
+                    auto& p = *local.plugin;
+                    local.evidence = p.classification + " • Score " + std::to_string(p.score) +
+                                     "/100 • " + p.provider.name + " (" + p.provider.id + " " +
+                                     p.provider.version + ") • " + local.evidence;
+                }
+                local.consequence = "Inspect manually. No cleanup action.";
+            }
+        }
+        if (!local.kind.empty()) {
+            local.path = path;
+            local.id = DirectoryId{root.root, path.lexically_relative(root.root), root.volume,
+                                   here.status.st_ino, root.root_inode};
+            if (!local.custom && !force) describe(local, markers, parent, cargo);
+        }
+    }
+    // A worker on macOS has a small stack. Keep marker sets and findings off
+    // the recursive call stack, including at the 256-directory depth limit.
+    struct DirectoryState {
+        Markers markers;
+        Finding local;
+        std::vector<std::string> children;
+        fs::path next;
+    };
+    void walk(DIR* dir, const OpenDirectoryInfo& here, const fs::path& path, const Markers& parent,
+              const fs::path& cargo, Finding* active, bool included = true,
+              Finding* candidate = nullptr) {
         const auto first_row = result.rows.size();
         auto before = result.errors, skipped = result.links_skipped;
         int fd = dirfd(dir);
-        struct stat here{};
-        if (fd < 0 || fstat(fd, &here) != 0) {
-            error(path);
-            return;
-        }
-        Markers markers;
-        std::vector<std::string> children;
-        Finding local;
+        auto state = std::make_unique<DirectoryState>();
+        auto& [markers, local, children, next] = *state;
         auto& row = active ? *active : local;
-        if (!active) record(local, here, ".");
-        while (!stop.stop_requested()) {
-            errno = 0;
-            auto entry = readdir(dir);
-            if (!entry) {
-                if (errno) error(path);
-                break;
+        if (!active) record(uid, local, here.status, ".");
+        if (parent.cargo && path.filename() == "target")
+            next = path.parent_path();
+        else if (!cargo.empty() && path.parent_path().filename() == "target" &&
+                 path.filename().string().find('-') != std::string::npos)
+            next = cargo;
+        auto descend = [&] {
+            for (auto& child : children) {
+                if (stop.stop_requested()) return;
+                try {
+                    auto sub = open_directory(fd, child.c_str());
+                    OpenDirectoryInfo opened;
+                    const auto& st = opened.status;
+                    auto child_fd = dirfd(sub.get());
+                    if (child_fd < 0 || !opened.read(child_fd)) {
+                        error(path / child);
+                        continue;
+                    }
+                    if (VolumeId(st.st_dev) != root.volume ||
+                        (here.mount && opened.mount && here.mount != opened.mount)) {
+                        ++result.mounts_skipped;
+                        row.unsafe = true;
+                    } else if (ancestors.size() >= 256 || !ancestors.insert(st.st_ino).second)
+                        error(path / child);
+                    else {
+                        walk(sub.get(), opened, path / child, markers, next, active,
+                             included && in_scope(child, path == root.root),
+                             active ? nullptr : candidate);
+                        ancestors.erase(st.st_ino);
+                    }
+                } catch (const std::system_error&) {
+                    error(path / child);
+                }
             }
-            std::string_view name(entry->d_name);
-            if (name == "." || name == "..") continue;
+            children.clear();
+        };
+        auto visit = [&](const char* raw, const struct stat* metadata) {
+            if (stop.stop_requested()) return;
+            std::string_view name(raw);
+            if (name == "." || name == "..") return;
             if (++result.entries % 256 == 0 && progress) progress(result.entries);
             if (name == ".git" || name == ".hg" || name == ".svn") {
                 row.unsafe = true;
-                continue;
+                return;
             }
-            struct stat st{};
-            if (fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-                error(path / entry->d_name);
+            struct stat fallback{};
+            const auto& st = metadata ? *metadata : fallback;
+            if (!metadata && fstatat(fd, raw, &fallback, AT_SYMLINK_NOFOLLOW) != 0) {
+                error(path / raw);
             } else if (S_ISLNK(st.st_mode)) {
                 ++result.links_skipped;
                 row.unsafe = true;
@@ -283,15 +335,15 @@ struct Walker {
                 ++result.mounts_skipped;
                 row.unsafe = true;
             } else if (S_ISDIR(st.st_mode)) {
-                if (!excluded.empty() && excluded.contains(path / entry->d_name)) {
+                if (!excluded.empty() && excluded.contains(path / raw)) {
                     row.unsafe = true;
-                    continue;
+                    return;
                 }
                 children.emplace_back(name);
                 if (!active) markers.directory(name);
                 if (rules && !active && !candidate) rules->observe(markers.custom, name, true);
-                record(row, st, name, included && in_scope(name, !active));
-                if (candidate) record(*candidate, st, name);
+                record(uid, row, st, name, included && in_scope(name, !active));
+                if (candidate) record(uid, *candidate, st, name);
             } else if (S_ISREG(st.st_mode)) {
                 if (!active) markers.file(name);
                 if (rules && !active && !candidate) rules->observe(markers.custom, name, false);
@@ -299,74 +351,27 @@ struct Walker {
                               name == "meson.build" || name.ends_with(".csproj") ||
                               name.ends_with(".fsproj") || name.ends_with(".vbproj")))
                     row.unsafe = true;
-                record(row, st, name, included && in_scope(name, !active));
-                if (candidate) record(*candidate, st, name);
+                record(uid, row, st, name, included && in_scope(name, !active));
+                if (candidate) record(uid, *candidate, st, name);
             } else
                 row.unsafe = true;
-        }
+        };
+        // Detection needs all sibling markers. Inside a measured output, only
+        // the names in the current batch need to survive until descent.
+        auto flush = [&] {
+            if (active && !children.empty()) descend();
+        };
+        if (!reader.read(dir, here.status, stop, visit, flush)) error(path);
         if (stop.stop_requested()) return;
         if (!active) {
-            if (markers.cargo) result.manifests.push_back(path);
-            local.kind = force ? "Measured" : markers.classify(path, parent, !cargo.empty());
-            if (rules && !candidate && local.kind.empty() && path != root.root) {
-                auto match = rules->detect(path.filename().native(), markers.custom, parent.custom);
-                if (!match.label.empty()) {
-                    local.custom = true;
-                    local.plugin = std::move(match.plugin);
-                    local.kind = "Lua: " + match.label;
-                    local.owners = {path.parent_path()};
-                    local.evidence =
-                        "Custom inventory rule • " + local.kind + " • " + display(match.file.string());
-                    if (local.plugin) {
-                        auto& p = *local.plugin;
-                        local.evidence = p.classification + " • Score " + std::to_string(p.score) +
-                                         "/100 • " + p.provider.name + " (" + p.provider.id + " " +
-                                         p.provider.version + ") • " + local.evidence;
-                    }
-                    local.consequence = "Inspect manually. No cleanup action.";
-                    candidate = &local;
-                }
-            }
-            if (!local.kind.empty()) {
-                local.path = path;
-                local.id = DirectoryId{root.root, path.lexically_relative(root.root), root.volume,
-                                       here.st_ino, root.root_inode};
-                if (candidate != &local) {
-                    if (!force) describe(local, markers, parent, cargo);
-                    active = &local;
-                }
-            }
+            classify(path, here, markers, parent, cargo, local, !candidate);
+            if (local.custom)
+                candidate = &local;
+            else if (!local.kind.empty())
+                active = &local;
         }
-        fs::path next;
-        if (parent.cargo && path.filename() == "target")
-            next = path.parent_path();
-        else if (!cargo.empty() && path.parent_path().filename() == "target" &&
-                 path.filename().string().find('-') != std::string::npos)
-            next = cargo;
-        for (auto& child : children) {
-            if (stop.stop_requested()) return;
-            try {
-                auto sub = open_directory(fd, child.c_str());
-                struct stat st{};
-                auto child_fd = dirfd(sub.get());
-                if (child_fd < 0 || fstat(child_fd, &st) != 0) {
-                    error(path / child);
-                    continue;
-                }
-                if (VolumeId(st.st_dev) != root.volume || different_mount(dir, child_fd)) {
-                    ++result.mounts_skipped;
-                    row.unsafe = true;
-                } else if (ancestors.size() >= 256 || !ancestors.insert(st.st_ino).second)
-                    error(path / child);
-                else {
-                    walk(sub.get(), path / child, markers, next, active,
-                         included && in_scope(child, path == root.root), active ? nullptr : candidate);
-                    ancestors.erase(st.st_ino);
-                }
-            } catch (const std::system_error&) {
-                error(path / child);
-            }
-        }
+        descend();
+        if (stop.stop_requested()) return;
         // Keep looking for native matches and Cargo manifests inside a proposed
         // rule match. Any nested native finding takes precedence over that proposal.
         if (candidate) candidate->unsafe |= row.unsafe;
@@ -387,13 +392,13 @@ Inventory collect(const fs::path& root, const std::stop_token& stop, Progress pr
     auto resolved = fs::canonical(root);
     auto dir = open_directory(AT_FDCWD, resolved.c_str());
     auto id = identify(resolved, resolved);
-    struct stat opened{};
+    OpenDirectoryInfo opened;
     auto fd = dirfd(dir.get());
-    if (fd < 0 || fstat(fd, &opened) || opened.st_ino != id.inode ||
-        VolumeId(opened.st_dev) != id.volume)
+    if (fd < 0 || !opened.read(fd) || opened.status.st_ino != id.inode ||
+        VolumeId(opened.status.st_dev) != id.volume)
         throw std::runtime_error("Root changed during scan");
     Walker walker{{}, id, {id.inode}, stop, std::move(progress), excluded, force, go_build, rules};
-    walker.walk(dir.get(), resolved, {}, {}, nullptr);
+    walker.walk(dir.get(), opened, resolved, {}, {}, nullptr);
     return std::move(walker.result);
 }
 } // namespace

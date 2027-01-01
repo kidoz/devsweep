@@ -1,6 +1,7 @@
 #include "rule_service.hpp"
 #include "discovery.hpp"
 #include "registry.hpp"
+#include "rule_sources.hpp"
 #include <algorithm>
 
 namespace devsweep {
@@ -68,30 +69,26 @@ RuleReport LocalInventory::validate_rules(std::span<const fs::path> paths, const
         throw std::runtime_error("Select between 1 and 16 rules files");
     RuleReport report;
     PluginBindings bindings(options);
-    for (const auto& path : paths) {
+    for (const auto& source : load_sources(providers.files(), paths, stop, false)) {
         if (stop.stop_requested()) throw std::runtime_error("Validation cancelled");
         RuleCheck check;
-        check.file = path;
+        check.file = source.file;
         try {
-            auto source = providers.files().read_regular(path, max_rule_source);
-            auto detector = create_rules(source, stop);
-            if (!detector) throw std::runtime_error("Missing Lua detector");
+            auto detector = source.create(create_rules, stop);
             check.plugin = detector->plugin;
             for (const auto& [key, value] : detector->parameters)
                 check.parameters[key] = std::holds_alternative<bool>(value)  ? "boolean"
                                         : std::holds_alternative<int>(value) ? "integer"
                                                                              : "string";
             bindings.bind(*detector);
-            // Probe both empty and populated marker tables. A real scan checks every return value.
-            detector->detect("sample", {}, {});
-            constexpr RuleMarkers present{UINT32_MAX, UINT32_MAX};
-            detector->detect("sample", present, present);
+            probe_rule(*detector);
             check.tested = detector->self_test();
         } catch (const std::runtime_error& e) {
             check.error = display(e.what());
         }
         report.checks.push_back(std::move(check));
     }
+    if (stop.stop_requested()) throw std::runtime_error("Validation cancelled");
     report.error = bindings.error();
     return report;
 }

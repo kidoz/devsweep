@@ -1,5 +1,6 @@
 #pragma once
 #include "core.hpp"
+#include "packages.hpp"
 
 namespace devsweep {
 class RuleService;
@@ -7,6 +8,7 @@ class VolumeSampler;
 class SettingsStore;
 struct Options {
     std::string command;
+    PackageCommand package;
     ScanRequest request;
     Policy policy;
     std::vector<std::string> selections;

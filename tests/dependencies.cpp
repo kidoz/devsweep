@@ -52,8 +52,8 @@ struct FakeResources final : VolumeSampler, InventoryService, CleanupService {
     bool redirected{};
 
     Volume volume(const fs::path& path) override { return {17, path, GiB, 100 * GiB, 50 * GiB}; }
-    Snapshot discover(ScanRequest& req, SnapshotId id, const std::stop_token&,
-                      const EventSink&) override {
+    Snapshot discover(ScanRequest& req, SnapshotId id, const std::stop_token&, const EventSink&,
+                      RefreshHint) override {
         Snapshot s;
         s.generation = id;
         s.roots = req.roots;

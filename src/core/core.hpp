@@ -72,6 +72,19 @@ struct PluginIdentity {
     std::string id, name, version;
     bool operator==(const PluginIdentity&) const = default;
 };
+struct PluginTotals {
+    Bytes matches{}, allocated{}, logical{};
+};
+struct PluginAdvice {
+    std::string summary, recommendation;
+};
+struct PluginRun {
+    fs::path source;
+    PluginTotals totals;
+    PluginAdvice advice;
+    Bytes calls{}, elapsed_ns{}, peak_bytes{};
+    bool reporting{};
+};
 struct PluginFinding {
     PluginIdentity provider;
     std::string classification;
@@ -131,14 +144,24 @@ struct ScanRequest {
     Settings settings;
     std::vector<fs::path> rules;
     PluginOptions plugin_options;
+    bool profile_plugins{};
     bool caches{}, docker{}, temporary{}, trust_cargo{};
     std::chrono::milliseconds timeout{10000};
 };
+// Per-root counts let a desktop refresh reuse findings without a per-file index.
+struct RootSummary {
+    DirectoryId identity;
+    size_t entries{}, links{}, mounts{}, manifest_start{}, manifest_count{};
+};
 struct Snapshot : Inventory {
+    std::map<fs::path, RootSummary> summaries;
+    size_t reused_roots{};
     SnapshotId generation{};
     std::vector<fs::path> roots;
     std::map<VolumeId, Volume> volumes;
     std::map<std::string, std::string> providers;
+    std::map<std::string, PluginRun> plugins;
+    bool profiled{};
     std::time_t started{}, finished{};
     bool interrupted{};
     std::optional<size_t> changes;

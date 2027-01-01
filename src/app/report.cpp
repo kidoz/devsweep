@@ -88,6 +88,28 @@ void identity(Object obj, const PluginIdentity& plugin) {
     number(provider, "api_version", plugin_api_version);
 }
 void snapshot(Object obj, const Snapshot& s, const Options& options) {
+    Object reports = nullptr;
+    auto profiles = s.profiled ? list(obj, "plugin_profiles") : nullptr;
+    for (const auto& [id, run] : s.plugins) {
+        if (!run.advice.summary.empty()) {
+            if (!reports) reports = list(obj, "plugin_reports");
+            auto row = item(reports);
+            put(row, "id", id);
+            put(row, "summary", run.advice.summary);
+            if (!run.advice.recommendation.empty())
+                put(row, "recommendation", run.advice.recommendation);
+            number(row, "matches", run.totals.matches);
+            number(row, "allocated_bytes", run.totals.allocated);
+            number(row, "logical_bytes", run.totals.logical);
+        }
+        if (profiles) {
+            auto row = item(profiles);
+            put(row, "id", id);
+            number(row, "calls", run.calls);
+            number(row, "elapsed_ns", run.elapsed_ns);
+            number(row, "peak_bytes", run.peak_bytes);
+        }
+    }
     number(obj, "generation", s.generation);
     number(obj, "started", s.started);
     number(obj, "finished", s.finished);
@@ -177,6 +199,43 @@ std::string report(const Event& e) {
     put(doc.get(), "message", e.message);
     number(doc.get(), "time", std::time(nullptr));
     if (e.sample) volume(doc.get(), *e.sample);
+    return encode(doc);
+}
+std::string plugin_notes(const Snapshot& s) {
+    std::string notes;
+    for (const auto& [id, run] : s.plugins) {
+        if (!run.advice.summary.empty()) notes += id + " • " + run.advice.summary + "\n";
+        if (!run.advice.recommendation.empty())
+            notes += "Recommendation • " + run.advice.recommendation + "\n";
+        if (s.profiled)
+            notes += id + " • " + std::to_string(run.calls) + " calls • " +
+                     std::to_string(run.elapsed_ns) + " ns • " + std::to_string(run.peak_bytes) +
+                     " bytes peak\n";
+    }
+    return notes;
+}
+std::string report(const PackageResult& result) {
+    auto doc = document("packages");
+    put(doc.get(), "action", result.action);
+    auto entries = list(doc.get(), "packages");
+    for (const auto& entry : result.entries) {
+        auto row = item(entries);
+        put(row, "path", entry.file.string());
+        flag(row, "installed", entry.installed);
+        flag(row, "compatible", entry.error.empty());
+        if (!entry.error.empty()) put(row, "error", entry.error);
+        if (entry.manifest) {
+            const auto& m = *entry.manifest;
+            put(row, "id", m.plugin.id);
+            put(row, "name", m.plugin.name);
+            put(row, "version", m.plugin.version);
+            number(row, "api_version", m.api);
+            auto deps = list(row, "requires");
+            for (const auto& [key, version] : m.dependencies)
+                json_object_array_add(
+                    deps, json_object_new_string(std::string(key).append("@").append(version).c_str()));
+        }
+    }
     return encode(doc);
 }
 std::string plugin_report(const ScanRequest& request) {

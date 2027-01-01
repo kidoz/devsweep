@@ -18,6 +18,7 @@ void render(const Snapshot& s, const Options& options) {
         std::cout << summary(v) << '\n';
     for (auto& [name, status] : s.providers)
         std::cout << name << "  " << display(status) << '\n';
+    std::cout << plugin_notes(s);
     std::cout << std::setw(12) << "Allocated" << std::setw(12) << "Logical"
               << "  Type    Path / estimate / age / status\n";
     size_t count = 0;
@@ -64,6 +65,12 @@ int main(int argc, char** argv) {
         auto o = application.parse(argc, argv);
         json = o.json;
         log = o.log_json;
+        if (o.command == "packages") {
+            auto result = application.packages().execute(o.package);
+            if (log) diagnostics.event("plugins", result.entries.size(), "complete");
+            std::cout << (json ? report(result) : result.text()) << '\n';
+            return 0;
+        }
         if (o.command == "plugins") {
             if (log) diagnostics.event("plugins", o.request.rules.size(), "complete");
             if (json)
@@ -120,7 +127,8 @@ int main(int argc, char** argv) {
             else if (o.progress)
                 std::cerr << e.message << " " << e.entries << '\n';
         };
-        auto snap = session.scan(o.request, stop, progress);
+        auto initial = session.scan_shared(o.request, stop, progress);
+        const auto& snap = *initial;
         if (log) diagnostics.scan(snap);
         if (!json)
             render(snap, o);
@@ -176,14 +184,14 @@ int main(int argc, char** argv) {
                           << size_label(*out.after);
             std::cout << '\n';
         }
-        std::optional<Snapshot> after;
+        std::shared_ptr<const Snapshot> after;
         if (!stop.stop_requested()) {
-            after = session.scan(o.request, stop, progress);
+            after = session.scan_shared(o.request, stop, progress);
             if (log) diagnostics.scan(*after);
             if (!json) render(*after, o);
             ok &= !after->interrupted && !after->errors;
         }
-        if (json) std::cout << report(o, snap, &plan, &receipt, after ? &*after : nullptr) << '\n';
+        if (json) std::cout << report(o, snap, &plan, &receipt, after.get()) << '\n';
         return ok ? 0 : 1;
     } catch (const std::exception& e) {
         if (log) diagnostics.event("command", 0, "error");
@@ -192,7 +200,8 @@ int main(int argc, char** argv) {
         else if (!log)
             std::cerr << display(e.what())
                       << "\nUsage: devsweep scan|monitor|preview|clean ROOT... [--select PATH_OR_ID] "
-                         "[--rules FILE]... [--user-rules] [--plugin-option ID.KEY=VALUE] [--caches] "
+                         "[--rules FILE]... [--user-rules] [--plugin-option ID.KEY=VALUE] "
+                         "[--profile-plugins] [--caches] "
                          "[--docker] [--temp] "
                          "[--trust-cargo] [--days N] "
                          "[--pin PATH] "
@@ -202,6 +211,8 @@ int main(int argc, char** argv) {
                          "devsweep history [--json] [--log-json]\n       "
                          "devsweep rules validate [FILE...] [--user-rules] [--plugin-option "
                          "ID.KEY=VALUE] [--json] [--log-json]\n       "
+                         "devsweep plugins init ID FILE | catalog [DIR] | installed | install FILE | "
+                         "uninstall ID [--json]\n"
                          "devsweep plugins list|enable|disable [FILENAME...] [--json] [--log-json]\n";
         return 2;
     }

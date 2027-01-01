@@ -36,8 +36,20 @@ Session::Session(SessionServices services, std::function<Clock::time_point()> no
 }
 
 Snapshot Session::scan(ScanRequest req, const std::stop_token& stop, const EventSink& sink) {
+    return *scan_shared(std::move(req), stop, sink);
+}
+
+std::shared_ptr<const Snapshot> Session::scan_shared(ScanRequest req, const std::stop_token& stop,
+                                                     const EventSink& sink, std::set<fs::path> dirty) {
     authoritative.reset();
-    auto result = services.inventory.discover(req, ++generation, stop, sink);
+    RefreshHint hint;
+    // A cancelled or failed attempt consumes a generation and invalidates reuse.
+    if (!dirty.empty() && current->generation == generation && !current->errors &&
+        request.settings == req.settings && !current->summaries.empty())
+        hint = {current.get(), std::move(dirty)};
+    auto published = std::make_shared<Snapshot>(
+        services.inventory.discover(req, ++generation, stop, sink, std::move(hint)));
+    auto& result = *published;
     result.interrupted |= stop.stop_requested();
     if (!result.interrupted) {
 #ifndef HAVE_SQLITE
@@ -45,31 +57,31 @@ Snapshot Session::scan(ScanRequest req, const std::stop_token& stop, const Event
         for (auto& row : result.rows)
             row.action.reset();
 #endif
-        if (current.generation && current.roots == result.roots && !current.errors && !result.errors &&
-            current.providers == result.providers)
-            result.changes = changed_resources(current, result);
+        if (current->generation && current->roots == result.roots && !current->errors &&
+            !result.errors && current->providers == result.providers)
+            result.changes = changed_resources(*current, result);
         try {
             services.history.record_snapshot(result);
         } catch (const std::exception& e) {
             result.providers["History"] = e.what();
         }
         request = std::move(req);
-        current = result;
+        current = published;
     }
     if (sink) sink({generation, result.interrupted ? "Interrupted" : "Finished", result.entries});
-    return result;
+    return published;
 }
 Plan Session::preview(SnapshotId id, std::span<const ResourceId> ids, const Policy& p,
                       const std::stop_token& stop) {
     authoritative.reset();
-    if (!id || id != generation || current.generation != id || current.errors || ids.empty())
+    if (!id || id != generation || current->generation != id || current->errors || ids.empty())
         throw std::runtime_error("Select resources from a complete, current scan");
     Plan plan{++revision, id, {}, {}};
     for (auto& key : ids) {
         if (stop.stop_requested()) throw std::runtime_error("Cancelled");
-        auto it =
-            std::find_if(current.rows.begin(), current.rows.end(), [&](auto& f) { return f.id == key; });
-        if (it == current.rows.end() || std::count(ids.begin(), ids.end(), key) != 1)
+        auto it = std::find_if(current->rows.begin(), current->rows.end(),
+                               [&](auto& f) { return f.id == key; });
+        if (it == current->rows.end() || std::count(ids.begin(), ids.end(), key) != 1)
             throw std::runtime_error("Missing or duplicate selection");
         if (!eligible(*it, p))
             throw std::runtime_error("Protected, recent, incomplete or inspect-only resource");

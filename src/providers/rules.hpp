@@ -16,6 +16,8 @@ struct RuleMarkers {
 };
 
 inline constexpr size_t max_plugin_parameters = 16;
+bool valid_plugin_label(std::string_view);
+bool valid_version(std::string_view);
 bool valid_plugin_key(std::string_view);
 bool valid_plugin_text(std::string_view);
 
@@ -35,6 +37,9 @@ class InventoryRules {
     std::uint32_t marker(std::string_view name) const;
     std::optional<PluginIdentity> plugin;
     std::map<std::string, Parameter> parameters;
+    bool reporting{};
+    virtual Bytes peak_bytes() const { return 0; }
+    virtual PluginAdvice report(const PluginTotals&) { return {}; }
     virtual bool self_test() { return false; }
     virtual Detection detect(std::string_view name, RuleMarkers here, RuleMarkers parent) = 0;
 };
@@ -67,12 +72,16 @@ class RuleSet {
     struct Entry {
         fs::path file;
         std::unique_ptr<InventoryRules> runtime;
+        PluginRun* run;
     };
     std::vector<Entry> entries;
 
   public:
     PluginBindings bindings;
-    explicit RuleSet(const PluginOptions& options) : bindings(options) {}
+    bool profile;
+    std::map<std::string, PluginRun> runs;
+    explicit RuleSet(const PluginOptions& options, bool profile = false)
+        : bindings(options), profile(profile) {}
     std::vector<std::string> issues;
     void add(const fs::path&, std::unique_ptr<InventoryRules>);
     void observe(MarkerSets&, std::string_view, bool directory) const;

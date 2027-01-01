@@ -6,7 +6,6 @@
 namespace devsweep {
 class ProviderRegistry;
 class LocalInventory final : public InventoryService, public VolumeSampler, public RuleService {
-    static constexpr size_t max_rule_source = size_t{64} * 1024;
     const ProviderRegistry& providers;
 
     RuleFactory create_rules;
@@ -19,7 +18,8 @@ class LocalInventory final : public InventoryService, public VolumeSampler, publ
     RuleReport validate_rules(std::span<const fs::path>, const std::stop_token&,
                               const PluginOptions& = {}) const override;
     Volume volume(const fs::path&) override;
-    Snapshot discover(ScanRequest&, SnapshotId, const std::stop_token&, const EventSink&) override;
+    Snapshot discover(ScanRequest&, SnapshotId, const std::stop_token&, const EventSink&,
+                      RefreshHint = {}) override;
 };
 
 class LocalCleanup final : public CleanupService {

@@ -13,11 +13,16 @@ class VolumeSampler {
     virtual Volume volume(const fs::path&) = 0;
 };
 
+struct RefreshHint {
+    const Snapshot* previous{};
+    std::set<fs::path> dirty;
+};
 class InventoryService {
   public:
     virtual ~InventoryService() = default;
     // Normalize roots in the request for subsequent cleanup revalidation.
-    virtual Snapshot discover(ScanRequest&, SnapshotId, const std::stop_token&, const EventSink&) = 0;
+    virtual Snapshot discover(ScanRequest&, SnapshotId, const std::stop_token&, const EventSink&,
+                              RefreshHint = {}) = 0;
 };
 
 class CleanupService {

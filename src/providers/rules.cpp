@@ -9,6 +9,25 @@
 #endif
 
 namespace devsweep {
+bool valid_plugin_label(std::string_view text) {
+    return !(text.empty() || text.size() > 48 || text.front() == ' ' || text.back() == ' ' ||
+             text.find_first_not_of(
+                 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ._+-") != text.npos);
+}
+
+bool valid_version(std::string_view version) {
+    for (int i = 0; i < 3; ++i) {
+        auto dot = version.find('.');
+        auto field = version.substr(0, dot);
+        if (field.empty() || field.size() > 6 || (field.size() > 1 && field.front() == '0') ||
+            field.find_first_not_of("0123456789") != field.npos)
+            return false;
+        if (dot == version.npos) return i == 2;
+        version.remove_prefix(dot + 1);
+    }
+    return false;
+}
+
 bool valid_plugin_key(std::string_view key) {
     return !key.empty() && key.size() <= 32 && key.front() >= 'a' && key.front() <= 'z' &&
            key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") == key.npos;
@@ -72,7 +91,14 @@ void RuleSet::add(const fs::path& file, std::unique_ptr<InventoryRules> runtime)
     if (!runtime || entries.size() >= max_rule_files)
         throw std::runtime_error("Invalid inventory rule set");
     bindings.bind(*runtime);
-    entries.push_back({file, std::move(runtime)});
+    PluginRun* run = nullptr;
+    if (runtime->plugin) {
+        run = &runs[runtime->plugin->id];
+        run->source = file;
+        run->reporting = runtime->reporting;
+        if (profile) run->peak_bytes = runtime->peak_bytes();
+    }
+    entries.push_back({file, std::move(runtime), run});
 }
 
 void RuleSet::observe(MarkerSets& sets, std::string_view name, bool directory) const {
@@ -87,11 +113,23 @@ RuleMatch RuleSet::detect(std::string_view name, const MarkerSets& here, const M
     for (size_t i = 0; i < entries.size(); ++i) {
         auto& entry = entries[i];
         if (!entry.runtime) continue;
+        using Clock = std::chrono::steady_clock;
+        const bool measure = profile && entry.run;
+        auto start = measure ? Clock::now() : Clock::time_point{};
+        auto record = [&] {
+            if (!measure) return;
+            auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
+            entry.run->elapsed_ns += static_cast<Bytes>(elapsed.count());
+            ++entry.run->calls;
+            entry.run->peak_bytes = std::max(entry.run->peak_bytes, entry.runtime->peak_bytes());
+        };
         try {
             auto match = entry.runtime->detect(name, here[i], parent[i]);
+            record();
             if (!match.label.empty())
                 return {std::move(match.label), entry.file, std::move(match.plugin)};
         } catch (const std::runtime_error& e) {
+            record();
             issues.push_back(display(entry.file.string()) + " • " + e.what());
             if (entry.runtime->plugin) bindings.available.at(entry.runtime->plugin->id) = false;
             entry.runtime.reset();
@@ -108,7 +146,7 @@ constexpr int instruction_limit = 20000;
 
 struct Budget {
     std::stop_token stop;
-    size_t used{};
+    size_t used{}, peak{};
     int remaining{};
 
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- fixed lua_Alloc signature
@@ -123,7 +161,10 @@ struct Budget {
         }
         if (size > memory_limit - rest) return nullptr;
         void* result = std::realloc(ptr, size);
-        if (result) budget.used = rest + size;
+        if (result) {
+            budget.used = rest + size;
+            budget.peak = std::max(budget.peak, budget.used);
+        }
         return result;
     }
 
@@ -154,24 +195,8 @@ std::string identifier(lua_State* l, int index) {
 
 std::string label_at(lua_State* l, int index) {
     auto text = string_at(l, index);
-    if (text.empty() || text.size() > 48 || text.front() == ' ' || text.back() == ' ' ||
-        text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ._+-") !=
-            text.npos)
-        throw std::runtime_error("Invalid Lua inventory label");
+    if (!valid_plugin_label(text)) throw std::runtime_error("Invalid Lua inventory label");
     return std::string(text);
-}
-
-bool valid_version(std::string_view version) {
-    for (int i = 0; i < 3; ++i) {
-        auto dot = version.find('.');
-        auto field = version.substr(0, dot);
-        if (field.empty() || field.size() > 6 || (field.size() > 1 && field.front() == '0') ||
-            field.find_first_not_of("0123456789") != field.npos)
-            return false;
-        if (dot == version.npos) return i == 2;
-        version.remove_prefix(dot + 1);
-    }
-    return false;
 }
 
 Parameter parameter(lua_State* l) {
@@ -206,13 +231,16 @@ void read_plugin(lua_State* l, InventoryRules& rules) {
                 rules.parameters.emplace(identifier(l, -2), parameter(l));
                 lua_pop(l, 1);
             }
-        } else if (field != "api_version" && field != "markers" && field != "detect" && field != "test")
+        } else if (field != "api_version" && field != "markers" && field != "detect" &&
+                   field != "test" && field != "report")
             throw std::runtime_error("Unknown plugin field");
         lua_pop(l, 1);
     }
     if (info.id.empty() || info.version.empty() || info.name.empty())
         throw std::runtime_error("Plugin requires id, name and version");
     if (!lua_isnil(l, 4) && !lua_isfunction(l, 4)) throw std::runtime_error("Invalid plugin test");
+    if (!lua_isnil(l, 5) && !lua_isfunction(l, 5)) throw std::runtime_error("Invalid plugin report");
+    rules.reporting = lua_isfunction(l, 5);
     rules.plugin = std::move(info);
 }
 
@@ -246,6 +274,7 @@ class LuaRules final : public InventoryRules {
     std::unique_ptr<lua_State, decltype(&lua_close)> state;
     std::string_view name;
     RuleMarkers here{}, parent{};
+    PluginTotals totals;
 
     // Keep allocating API calls inside protected C callbacks. Lua errors can
     // jump out of these frames, so no C++ objects needing destruction live here.
@@ -277,7 +306,8 @@ class LuaRules final : public InventoryRules {
         if (!plugin) return 2;
         lua_pushvalue(l, 1);
         lua_getfield(l, 1, "test");
-        return 4;
+        lua_getfield(l, 1, "report");
+        return 5;
     }
 
     void push_parameters(lua_State* l) const {
@@ -293,6 +323,20 @@ class LuaRules final : public InventoryRules {
             }
             lua_setfield(l, -2, key.c_str());
         }
+    }
+
+    static int run_report(lua_State* l) {
+        auto* self = static_cast<LuaRules*>(lua_touserdata(l, 1));
+        lua_createtable(l, 0, 3);
+        lua_pushinteger(l, static_cast<lua_Integer>(self->totals.matches));
+        lua_setfield(l, -2, "matches");
+        lua_pushinteger(l, static_cast<lua_Integer>(self->totals.allocated));
+        lua_setfield(l, -2, "allocated_bytes");
+        lua_pushinteger(l, static_cast<lua_Integer>(self->totals.logical));
+        lua_setfield(l, -2, "logical_bytes");
+        self->push_parameters(l);
+        lua_call(l, 2, 1);
+        return 1;
     }
 
     static int run_test(lua_State* l) {
@@ -363,7 +407,7 @@ class LuaRules final : public InventoryRules {
             }
             throw std::runtime_error(message);
         }
-        call(1, 4);
+        call(1, 5);
         if (lua_isboolean(l, 1))
             throw std::runtime_error("Unsupported Lua api_version (expected integer 1 or 2)");
         if (!lua_isfunction(l, 1))
@@ -380,9 +424,43 @@ class LuaRules final : public InventoryRules {
             lua_pop(l, 1);
         }
         if (lua_istable(l, 3)) read_plugin(l, *this);
-        // Keep detect and the optional test rooted at slots 1 and 2.
-        lua_replace(l, 2);
+        // Root detect, test and report at slots 1, 2 and 3.
+        lua_remove(l, 3);
+        lua_remove(l, 2);
+    }
+
+    Bytes peak_bytes() const override { return budget.peak; }
+
+    PluginAdvice report(const PluginTotals& input) override {
+        if (!reporting) return {};
+        if (input.allocated > static_cast<Bytes>(LUA_MAXINTEGER) ||
+            input.logical > static_cast<Bytes>(LUA_MAXINTEGER))
+            throw std::runtime_error("Plugin totals out of range");
+        totals = input;
+        auto l = state.get();
+        lua_pushcfunction(l, run_report);
+        lua_pushlightuserdata(l, this);
+        lua_pushvalue(l, 3);
+        call(2, 1);
+        if (!lua_istable(l, -1)) throw std::runtime_error("Expected a plugin report table");
+        PluginAdvice result;
+        lua_pushnil(l);
+        while (lua_next(l, -2)) {
+            auto key = string_at(l, -2);
+            auto text = string_at(l, -1);
+            if (text.empty() || !valid_plugin_text(text))
+                throw std::runtime_error("Invalid plugin report text");
+            if (key == "summary")
+                result.summary = text;
+            else if (key == "recommendation")
+                result.recommendation = text;
+            else
+                throw std::runtime_error("Unknown plugin report field");
+            lua_pop(l, 1);
+        }
         lua_pop(l, 1);
+        if (result.summary.empty()) throw std::runtime_error("Missing plugin summary");
+        return result;
     }
 
     bool self_test() override {

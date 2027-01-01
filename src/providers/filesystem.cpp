@@ -13,25 +13,32 @@ fs::path NativeFilesystem::home() const {
     return fs::canonical(path);
 }
 std::vector<fs::path> NativeFilesystem::user_rules() const {
-    auto dir = home();
-    for (auto part : {".devsweep", "rules"}) {
-        dir /= part;
-        auto type = fs::symlink_status(dir);
-        if (!fs::exists(type)) return {};
-        if (!fs::is_directory(type))
-            throw std::runtime_error("Expected a real ~/.devsweep/rules directory");
-    }
+    auto base = home() / ".devsweep";
+    if (!fs::exists(fs::symlink_status(base))) return {};
+    if (!fs::is_directory(fs::symlink_status(base)))
+        throw std::runtime_error("Expected a real ~/.devsweep directory");
     std::vector<fs::path> paths;
-    for (const auto& item : fs::directory_iterator(dir)) {
-        const auto& file = item.path();
-        if (file.extension() != ".lua" || file.filename().native().starts_with('.') ||
-            !fs::is_regular_file(item.symlink_status()))
-            continue;
-        if (paths.size() >= max_rule_files)
-            throw std::runtime_error("Too many user rules. Select individual files with --rules.");
-        paths.push_back(file);
+    std::set<fs::path> names;
+    for (auto part : {"rules", "plugins"}) {
+        auto dir = base / part;
+        auto type = fs::symlink_status(dir);
+        if (!fs::exists(type)) continue;
+        if (!fs::is_directory(type))
+            throw std::runtime_error("Expected a real rules or plugins directory");
+        for (const auto& item : fs::directory_iterator(dir)) {
+            const auto& file = item.path();
+            if (file.extension() != ".lua" || file.filename().native().starts_with('.') ||
+                !fs::is_regular_file(item.symlink_status()))
+                continue;
+            if (paths.size() >= max_rule_files)
+                throw std::runtime_error("Too many user rules. Select individual files with --rules.");
+            if (!names.insert(file.filename()).second)
+                throw std::runtime_error("Duplicate user rule filename");
+            paths.push_back(file);
+        }
     }
-    std::sort(paths.begin(), paths.end());
+    std::sort(paths.begin(), paths.end(),
+              [](const auto& a, const auto& b) { return a.filename() < b.filename(); });
     return paths;
 }
 fs::path NativeFilesystem::canonical(const fs::path& path) const {

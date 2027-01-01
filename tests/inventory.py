@@ -25,6 +25,29 @@ class Inventory(unittest.TestCase):
     def scan(self):
         return subprocess.check_output([cli, 'scan', self.root], text=True)
 
+    def test_batched_metadata_and_streamed_descent(self):
+        self.file("package.json")
+        # Short directory records, multiple batches, and a nested batch that
+        # reuses the same buffer before the parent enumeration resumes.
+        base = self.root / "node_modules/packages"
+        files = [self.file(f"node_modules/packages/{i}/a", i % 17) for i in range(800)]
+        files.extend(self.file(f"node_modules/packages/0/f{i}", i % 13) for i in range(700))
+        sparse = self.file("node_modules/packages/0/sparse")
+        with sparse.open("wb") as stream:
+            stream.seek(1024 * 1024)
+            stream.write(b"x")
+        files.append(sparse)
+        os.link(sparse, base / "799/alias")
+        (base / "0/loop").symlink_to(base)
+        report = json.loads(subprocess.check_output([cli, "scan", self.root, "--json"]))
+        self.assertEqual(report["errors"], 0)
+        self.assertEqual(report["entries"], len(files) + 805)
+        self.assertEqual(report["links_skipped"], 1)
+        self.assertEqual(len(report["resources"]), 1)
+        finding = report["resources"][0]
+        self.assertEqual(finding["logical_bytes"], sum(p.stat().st_size for p in files))
+        self.assertEqual(finding["allocated_bytes"], sum(p.stat().st_blocks * 512 for p in files))
+
     def test_inventory_only_detectors(self):
         for name in (
             "py/module.py", "py/__pycache__/module.cpython-313.pyc",

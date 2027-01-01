@@ -323,6 +323,185 @@ class Plugins(Fixture):
         self.assertNotIn(".lua", proc.stderr)
         return json.loads(proc.stdout)
 
+    def package(self, key, requires=()):
+        sample = self.example.parents[1] / "packages/static.lua"
+        header, body = sample.read_text().split("\n", 1)
+        prefix = "-- devsweep-package "
+        data = json.loads(header.removeprefix(prefix))
+        data.update(id=key, requires=list(requires))
+        file = self.home / (key + ".lua")
+        file.write_text(
+            prefix
+            + json.dumps(data)
+            + "\n"
+            + body.replace('id = "static"', f'id = "{key}"')
+        )
+        return file
+
+    def test_package_lifecycle(self):
+        file = self.home / "sample.lua"
+        self.assertEqual(self.manage("catalog")["packages"], [])
+        self.assertEqual(self.manage("installed")["packages"], [])
+        self.assertFalse((self.home / ".devsweep").exists())
+        self.manage("init", "bad/id", file, status=2)
+        self.manage("init", "demo", file)
+        original = file.read_bytes()
+        self.manage("init", "different", file, status=2)
+        self.assertEqual(file.read_bytes(), original)
+        self.assertTrue(self.validate(file)["rules"][0]["test_passed"])
+        (installed,) = self.manage("install", file)["packages"]
+        target = self.home / ".devsweep/plugins/demo.lua"
+        self.assertEqual(Path(installed["path"]), target)
+        self.assertTrue(installed["installed"])
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(target.stat().st_mode & 0o077, 0)
+        self.manage("install", file, status=2)
+        self.assertEqual(self.manage("installed")["packages"], [installed])
+        self.assertEqual(self.invoke(rules=False)["resources"], [])
+        result = self.invoke("--user-rules", rules=False)
+        self.assertEqual(result["resources"][0]["plugin"]["id"], "demo")
+        self.assertNotIn("plugin_profiles", result)
+        self.assertTrue(self.manage("catalog", self.home)["packages"][-1]["installed"])
+        self.manage("disable", "demo.lua")
+        self.assertEqual(self.invoke("--user-rules", rules=False)["resources"], [])
+        (backup,) = self.manage("uninstall", "demo")["packages"]
+        self.assertFalse(target.exists())
+        self.assertEqual(Path(backup["path"]).read_bytes(), original)
+        self.assertEqual(self.manage("list")["plugins"], [])
+        self.manage("install", file)
+        self.assertFalse(self.manage("list")["plugins"][0]["enabled"])
+        self.manage("enable", "demo.lua")
+        self.assertTrue(self.validate()["valid"])
+
+    def test_catalog_reads_only_headers(self):
+        folder = self.home / "catalog"
+        folder.mkdir()
+        file = self.package("demo")
+        header = file.read_text().splitlines()[0]
+        (folder / "a.lua").write_text(header + "\nwhile true do end")
+        (folder / "b.lua").write_text(
+            header.replace('"api_version": 2', '"api_version": 3')
+        )
+        (folder / "c.lua").write_text("return {}")
+        (folder / "d.lua").symlink_to(file)
+        (folder / ".hidden.lua").write_text("ignored")
+        (folder / "sub.lua").mkdir()
+        os.mkfifo(folder / "fifo.lua")
+        a, b, c = self.manage("catalog", folder)["packages"]
+        self.assertTrue(a["compatible"])
+        self.assertFalse(b["compatible"])
+        self.assertFalse(c["compatible"])
+        self.assertFalse((self.home / ".devsweep").exists())
+        for row in (a, b, c):
+            self.manage("install", row["path"], status=2)
+        self.assertEqual(self.manage("installed")["packages"], [])
+
+    def test_package_requirements(self):
+        base = self.package("base")
+        child = self.package("child", ["base@1.0.0"])
+        self.manage("install", child, status=2)
+        self.validate(child, status=1)
+        self.assertTrue(self.validate(child, base)["valid"])
+        self.manage("install", base)
+        self.manage("install", self.package("wrong", ["base@1.0.1"]), status=2)
+        self.manage("install", child)
+        self.manage("uninstall", "base", status=2)
+        self.manage("disable", "base.lua")
+        self.validate(status=1)
+        snap = self.invoke("--user-rules", status=1, rules=False)
+        self.assertEqual(snap["resources"], [])
+        self.assertIn("base@1.0.0", str(snap["issues"]))
+        self.manage("enable", "base.lua")
+        self.assertTrue(self.validate()["valid"])
+        self.manage("uninstall", "child")
+        self.manage("uninstall", "base")
+        cycle = self.validate(self.package("base", ["child@1.0.0"]), child, status=1)
+        self.assertTrue(all(not r["valid"] for r in cycle["rules"]))
+
+    def test_reject_bad_packages_and_paths(self):
+        file = self.package("demo")
+        source = file.read_text()
+        for bad in (
+            source.replace('id = "demo"', 'id = "other"'),
+            source.replace('"format": 1', '"format": 2'),
+            source.replace('"requires": []', '"requires": ["bad"]'),
+            source.replace('"requires": []', '"requires": ["demo@1.0.0"]'),
+            source.replace("== 70", "== 90"),
+            "-- devsweep-package {}\n" + source,
+        ):
+            file.write_text(bad)
+            self.manage("install", file, status=2)
+            self.validate(file, status=1)
+        file.write_text(source)
+        folder = self.home / ".devsweep/plugins"
+        folder.rmdir()
+        folder.symlink_to(self.root)
+        self.manage("install", file, status=2)
+        self.assertFalse((self.root / "demo.lua").exists())
+        folder.unlink()
+        (folder.parent / "rules").mkdir()
+        (folder.parent / "rules/demo.lua").write_text(rule)
+        self.manage("install", file, status=2)
+        self.assertEqual((folder.parent / "rules/demo.lua").read_text(), rule)
+
+    def test_report_and_profile_aggregation(self):
+        sample = self.example.parents[1] / "packages/static.lua"
+        self.assertTrue(self.validate(sample)["valid"])
+        second = self.home / "second"
+        (second / "public").mkdir(parents=True)
+        (second / "site.toml").touch()
+        (second / "public/index.html").write_bytes(b"hello")
+        result = self.invoke(
+            second, "--rules", sample, "--profile-plugins", rules=False
+        )
+        self.assertEqual(len(result["resources"]), 2)
+        (report,) = result["plugin_reports"]
+        self.assertEqual(report["matches"], 2)
+        self.assertEqual(report["summary"], "public outputs found 2")
+        self.assertIn("rebuild", report["recommendation"])
+        for key in ["allocated_bytes", "logical_bytes"]:
+            self.assertEqual(report[key], sum(r[key] for r in result["resources"]))
+        (profile,) = result["plugin_profiles"]
+        self.assertEqual(profile["id"], "static")
+        self.assertGreaterEqual(profile["calls"], 2)
+        self.assertGreater(profile["elapsed_ns"], 0)
+        self.assertTrue(0 < profile["peak_bytes"] <= 1024**2)
+        (self.root / "package.json").touch()
+        self.site.rename(self.root / "node_modules")
+        snap = self.invoke(
+            "--rules",
+            sample,
+            "--plugin-option",
+            "static.folder=node_modules",
+            rules=False,
+        )
+        self.assertEqual(snap["resources"][0]["kind"], "Node")
+        (report,) = snap["plugin_reports"]
+        self.assertEqual(report["summary"], "node_modules outputs found 0")
+        self.assertNotIn("recommendation", report)
+
+    def test_report_constraints_and_budget(self):
+        for body in (
+            'return {summary="one",action="clean"}',
+            'return {summary="bad\\nvalue"}',
+            'return {summary="' + ("x" * 129) + '"}',
+            'return {recommendation="empty"}',
+            "return {summary=1}",
+            "while true do end",
+            'local s="x"; for i=1,24 do s=s..s end',
+        ):
+            self.script.write_text(
+                'return {api_version=2,id="advice",name="Advice",version="1.0.0",markers={},detect=function() end,report=function() '
+                + body
+                + " end}"
+            )
+            self.validate(self.script, status=1)
+            snap = self.invoke("--rules", self.example, status=1)
+            self.assertNotIn("plugin_reports", snap)
+            self.assertEqual(snap["providers"]["Lua/advice"], "Incomplete inventory")
+            self.assertEqual(snap["providers"]["Lua/site"], "Available")
+            self.assertFalse(snap["resources"][0]["eligible"])
+
     def test_metadata_and_self_test(self):
         report = self.manage("validate", self.example)
         self.assertTrue(report["valid"])

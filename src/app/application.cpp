@@ -2,11 +2,13 @@
 #include "discovery.hpp"
 #include "monitoring.hpp"
 #include "registry.hpp"
+#include "rule_sources.hpp"
 #include "store.hpp"
 
 namespace devsweep {
 struct Application::Components {
     NativeFilesystem files;
+    LocalPackages packages{files, lua_rules()};
     NativeProcessRunner runner;
     ProviderRegistry providers{files, runner};
     LocalInventory inventory{providers, lua_rules()};
@@ -26,6 +28,9 @@ Application::Application() : components(std::make_unique<Components>()) {
 Application::~Application() = default;
 Options Application::parse(int argc, char** argv, bool desktop) {
     return options(argc, argv, components->inventory, components->store, desktop, &rules());
+}
+PackageService& Application::packages() {
+    return components->packages;
 }
 RuleService& Application::rules() {
     return components->inventory;

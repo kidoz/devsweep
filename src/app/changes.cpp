@@ -1,8 +1,9 @@
 #include "changes.hpp"
-#ifdef __APPLE__
-#include <CoreServices/CoreServices.h>
 #include <condition_variable>
 #include <mutex>
+#include <sys/stat.h>
+#ifdef __APPLE__
+#include <CoreServices/CoreServices.h>
 #else
 #include <array>
 #include <cerrno>
@@ -11,11 +12,64 @@
 #include <memory>
 #include <poll.h>
 #include <sys/inotify.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 namespace devsweep {
+namespace {
+// Watch only explicitly selected paths, including replacements by an editor's atomic save.
+struct Stamp {
+    dev_t device{};
+    ino_t inode{};
+    off_t size{};
+    time_t modified{};
+    long ns{};
+    bool operator==(const Stamp&) const = default;
+};
+Stamp stamp(const fs::path& path) {
+    struct stat s{};
+    if (lstat(path.c_str(), &s) != 0 || !S_ISREG(s.st_mode)) return {};
+#ifdef __APPLE__
+    auto time = s.st_mtimespec;
+#else
+    auto time = s.st_mtim;
+#endif
+    return {s.st_dev, s.st_ino, s.st_size, time.tv_sec, time.tv_nsec};
+}
+class RuleFeed final : public ChangeSource {
+    std::atomic_bool dirty{};
+    std::jthread worker;
+
+  public:
+    explicit RuleFeed(const std::vector<fs::path>& paths) {
+        std::map<fs::path, Stamp> initial;
+        for (const auto& path : paths)
+            initial.emplace(path, stamp(path));
+        worker = std::jthread([this, files = std::move(initial)](const std::stop_token& stop) mutable {
+            std::mutex guard;
+            std::unique_lock lock(guard);
+            std::condition_variable_any timer;
+            while (!stop.stop_requested()) {
+                timer.wait_for(lock, stop, std::chrono::milliseconds(500), [] { return false; });
+                if (stop.stop_requested()) return;
+                for (auto& [file, previous] : files) {
+                    auto current = stamp(file);
+                    if (current != previous) {
+                        previous = current;
+                        dirty = true;
+                    }
+                }
+            }
+        });
+    }
+    bool active() const override { return true; }
+    bool changed() override { return dirty.exchange(false); }
+};
+} // namespace
+std::unique_ptr<ChangeSource> rule_changes(const std::vector<fs::path>& paths) {
+    if (paths.empty()) return {};
+    return std::make_unique<RuleFeed>(paths);
+}
 bool internal_change(std::string_view path) {
     return path == ".devsweep" || path.ends_with("/.devsweep") ||
            path.find("/.devsweep/") != path.npos || path.find("/.git/") != path.npos ||
@@ -24,15 +78,26 @@ bool internal_change(std::string_view path) {
 std::unique_ptr<ChangeSource> native_changes(const std::vector<fs::path>& roots) {
     return std::make_unique<ChangeFeed>(roots);
 }
+void ChangeFeed::mark(const fs::path* root) {
+    std::lock_guard lock(guard);
+    if (!root)
+        pending.all = true;
+    else if (!pending.all)
+        pending.roots.insert(*root);
+}
 ChangeFeed::ChangeFeed(std::vector<fs::path> roots)
-    : worker([this, roots = std::move(roots)](const std::stop_token& stop) {
+    : watched(std::move(roots)), worker([this](const std::stop_token& stop) {
           try {
-              if (!roots.empty()) watch(roots, stop);
+              for (auto& root : watched)
+                  root = fs::canonical(root);
+              if (!watched.empty()) watch(watched, stop);
           } catch (const std::exception&) {
-              // Request reconciliation if native coverage was lost.
-              dirty = true;
+              ready = false;
+              mark();
+              return;
           }
           ready = false;
+          if (!stop.stop_requested()) mark();
       }) {
 }
 #ifdef __APPLE__
@@ -55,11 +120,30 @@ void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token
         auto names = static_cast<char**>(data);
         for (size_t i = 0; i < n; ++i) {
             if (flags[i] & kFSEventStreamEventFlagRootChanged) self->ready = false;
-            std::string_view path(names[i]);
-            if ((flags[i] & (unsigned(kFSEventStreamEventFlagMustScanSubDirs) |
-                             unsigned(kFSEventStreamEventFlagRootChanged))) ||
-                !internal_change(path))
-                self->dirty = true;
+            constexpr unsigned lost = unsigned(kFSEventStreamEventFlagMustScanSubDirs) |
+                                      unsigned(kFSEventStreamEventFlagRootChanged) |
+                                      unsigned(kFSEventStreamEventFlagUserDropped) |
+                                      unsigned(kFSEventStreamEventFlagKernelDropped) |
+                                      unsigned(kFSEventStreamEventFlagMount) |
+                                      unsigned(kFSEventStreamEventFlagUnmount);
+            if (flags[i] & lost) {
+                self->mark();
+                continue;
+            }
+            if (internal_change(names[i])) continue;
+            try {
+                fs::path path(names[i]);
+                bool matched = false;
+                for (const auto& root : self->watched) {
+                    if (!within(path, root)) continue;
+                    self->mark(&root);
+                    matched = true;
+                }
+                if (!matched) self->mark();
+            } catch (...) {
+                // Do not propagate exceptions across the FSEvents callback.
+                self->mark();
+            }
         }
     };
     auto stream =
@@ -97,6 +181,8 @@ struct Watches {
     int notify;
     const std::stop_token& stop;
     size_t count{};
+    const fs::path* root{};
+    std::map<int, const fs::path*> owners{};
     bool install(int parent, const char* name, dev_t device = 0, unsigned depth = 0) {
         if (depth >= 256 || ++count > 8192 || stop.stop_requested()) return false;
         int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -113,7 +199,10 @@ struct Watches {
         auto target = "/proc/self/fd/" + std::to_string(fd);
         constexpr auto mask =
             IN_CREATE | IN_DELETE | IN_MOVE | IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF;
-        if (inotify_add_watch(notify, target.c_str(), mask) < 0) return false;
+        int wd = inotify_add_watch(notify, target.c_str(), mask);
+        if (wd < 0) return false;
+        auto [it, fresh] = owners.emplace(wd, root);
+        if (!fresh && it->second != root) it->second = nullptr;
         while (!stop.stop_requested()) {
             errno = 0;
             auto entry = readdir(dir.get());
@@ -135,13 +224,17 @@ struct Watches {
 };
 } // namespace
 void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token& stop) {
+    bool reconnecting = false;
     while (!stop.stop_requested()) {
         Descriptor notify{inotify_init1(IN_NONBLOCK | IN_CLOEXEC)};
         if (notify.fd < 0) return;
         Watches tree{notify.fd, stop};
-        for (const auto& root : roots)
+        for (const auto& root : roots) {
+            tree.root = &root;
             if (!tree.install(AT_FDCWD, root.c_str())) return;
+        }
         ready = true;
+        if (reconnecting) mark();
         pollfd event{notify.fd, POLLIN, 0};
         bool rebuild = false;
         while (!stop.stop_requested() && !rebuild) {
@@ -156,18 +249,19 @@ void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token
                 auto record = reinterpret_cast<const inotify_event*>(buffer.data() + offset);
                 offset += sizeof(inotify_event) + record->len;
                 if (record->len && internal_change(record->name)) continue;
-                dirty = true;
                 if (record->mask &
                         (IN_IGNORED | IN_Q_OVERFLOW | IN_MOVE_SELF | IN_DELETE_SELF | IN_UNMOUNT) ||
                     ((record->mask & IN_ISDIR) && (record->mask & (IN_CREATE | IN_DELETE | IN_MOVE))))
                     rebuild = true;
+                auto it = tree.owners.find(record->wd);
+                mark(rebuild || it == tree.owners.end() ? nullptr : it->second);
             }
         }
         ready = false;
         // A rescan after re-registration covers the short gap between watch sets.
         if (rebuild) {
+            reconnecting = true;
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            dirty = true;
         }
     }
 }

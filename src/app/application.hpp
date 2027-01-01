@@ -16,6 +16,7 @@ class Application {
     ~Application();
     Options parse(int argc, char** argv, bool desktop = false);
     RuleService& rules();
+    PackageService& packages();
     Session& session();
     SettingsStore& settings();
     HistoryStore& history();

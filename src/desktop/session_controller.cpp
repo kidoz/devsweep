@@ -50,6 +50,7 @@ struct RulePicker {
     std::shared_ptr<nk::Button> validate = nk::Button::create("Validate selected");
     std::shared_ptr<nk::TextArea> results = text_panel("Rule diagnostics", 4);
     std::shared_ptr<nk::TextArea> parameters = nk::TextArea::create();
+    std::shared_ptr<nk::CheckBox> profile = nk::CheckBox::create("Profile plugin calls");
     std::shared_ptr<nk::CheckBox> remember =
         nk::CheckBox::create("Save user file selection for --user-rules");
     std::vector<fs::path> user_files;
@@ -100,7 +101,9 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     nk::Window& window;
     Options opts;
     DashboardServices services;
-    Snapshot data;
+    std::shared_ptr<const Snapshot> data = std::make_shared<Snapshot>();
+    // Monitoring updates the visible samples independently of immutable scan results.
+    std::map<VolumeId, Volume> volumes;
     std::vector<ResourceId> chosen;
     std::vector<size_t> visible;
     std::optional<size_t> focused;
@@ -133,6 +136,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     std::optional<VolumeId> volume;
     bool viewing_history{};
     std::unique_ptr<ChangeSource> feed;
+    std::unique_ptr<ChangeSource> rule_feed;
     RefreshSchedule schedule;
     std::jthread worker, monitor;
 
@@ -165,22 +169,22 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         if (rules_button) rules_button->set_sensitive(!busy);
         scan_button->set_label(busy ? "Cancel" : "Scan");
         review_button->set_label("Review (" + std::to_string(chosen.size()) + ")");
-        review_button->set_sensitive(!busy && !chosen.empty() && !data.errors);
-        toggle->set_sensitive(!busy && focused && eligible(data.rows[*focused], opts.policy));
-        toggle->set_label(focused && checked(data.rows[*focused]) ? "Remove from review"
-                                                                  : "Add to review");
-        pin->set_sensitive(!busy && focused && data.rows[*focused].category == Category::Projects &&
-                           (!data.rows[*focused].pinned ||
-                            opts.request.settings.pins.contains(data.rows[*focused].owners.front())));
-        pin->set_label(focused && data.rows[*focused].pinned ? "Unpin project" : "Pin project");
+        review_button->set_sensitive(!busy && !chosen.empty() && !data->errors);
+        toggle->set_sensitive(!busy && focused && eligible(data->rows[*focused], opts.policy));
+        toggle->set_label(focused && checked(data->rows[*focused]) ? "Remove from review"
+                                                                   : "Add to review");
+        pin->set_sensitive(!busy && focused && data->rows[*focused].category == Category::Projects &&
+                           (!data->rows[*focused].pinned ||
+                            opts.request.settings.pins.contains(data->rows[*focused].owners.front())));
+        pin->set_label(focused && data->rows[*focused].pinned ? "Unpin project" : "Pin project");
     }
     void focus(size_t source) {
         if (source >= visible.size()) return;
         focused = visible[source];
-        auto& f = data.rows[*focused];
+        auto& f = data->rows[*focused];
         table->ensure_accessible().set_name("Storage resources • " + f.kind + " " +
                                             display(f.path.string()) + " • " + f.status());
-        panel->set_text(details(f));
+        panel->set_text(details(f) + (f.plugin ? "\n" + plugin_notes(*data) : ""));
         controls();
     }
     void show_history() {
@@ -229,8 +233,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         auto matches = [&](const std::string& value) {
             return folded(value).find(query) != std::string::npos;
         };
-        for (size_t i = 0; i < data.rows.size(); ++i) {
-            auto& f = data.rows[i];
+        for (size_t i = 0; i < data->rows.size(); ++i) {
+            auto& f = data->rows[i];
             if (filter == 4 ? eligible(f, opts.policy) : (filter >= 0 && int(f.category) != filter))
                 continue;
             if (!matches_age(f, opts)) continue;
@@ -248,12 +252,12 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         controls();
     }
     void title() {
-        next_volume->set_visible(data.volumes.size() > 1);
-        usage->set_visible(!data.volumes.empty());
-        capacity->set_visible(!data.volumes.empty());
-        if (!data.volumes.empty()) {
-            if (!volume || !data.volumes.contains(*volume)) volume = data.volumes.begin()->first;
-            const auto& v = data.volumes.at(*volume);
+        next_volume->set_visible(volumes.size() > 1);
+        usage->set_visible(!volumes.empty());
+        capacity->set_visible(!volumes.empty());
+        if (!volumes.empty()) {
+            if (!volume || !volumes.contains(*volume)) volume = volumes.begin()->first;
+            const auto& v = volumes.at(*volume);
             header->set_text(summary(v));
             double used = v.capacity ? 1.0 - static_cast<double>(std::min(v.capacity, v.available)) /
                                                  static_cast<double>(v.capacity)
@@ -264,16 +268,20 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             usage->ensure_accessible().set_name(label);
             capacity->set_text(label);
         }
-        if (data.finished)
-            coverage->set_text((filter < 0 ? "All resources" : std::string(filters[filter]->label())) +
-                               "   •   " + std::to_string(visible.size()) + " of " +
-                               std::to_string(data.rows.size()) + " shown   •   " +
-                               (data.changes ? std::to_string(*data.changes) + " changed   •   " : "") +
-                               (data.errors ? "Partial coverage" : "Complete walk") +
-                               "   •   Last scan " +
-                               std::to_string((std::time(nullptr) - data.finished) / 60) + " min ago");
+        if (data->finished)
+            coverage->set_text(
+                (filter < 0 ? "All resources" : std::string(filters[filter]->label())) + "   •   " +
+                std::to_string(visible.size()) + " of " + std::to_string(data->rows.size()) +
+                " shown   •   " +
+                (data->changes ? std::to_string(*data->changes) + " changed   •   " : "") +
+                (data->errors         ? "Partial coverage"
+                 : data->reused_roots ? "Incremental refresh"
+                                      : "Complete walk") +
+                "   •   Last scan " + std::to_string((std::time(nullptr) - data->finished) / 60) +
+                " min ago");
     }
-    void show(Snapshot s) {
+    void show(std::shared_ptr<const Snapshot> result) {
+        const auto& s = *result;
         if (opts.log_json) services.diagnostics.scan(s);
         if (s.interrupted) {
             status->set_text("Interrupted. Previous results retained. Scan again before review.");
@@ -282,12 +290,13 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             return;
         }
         table->set_model(nullptr);
-        data = std::move(s);
-        std::string notes;
-        for (auto& issue : data.issues)
+        data = std::move(result);
+        volumes = data->volumes;
+        auto notes = plugin_notes(*data);
+        for (auto& issue : data->issues)
             notes.append(issue).push_back('\n');
         std::set<int> errors;
-        for (auto& [name, msg] : data.providers) {
+        for (auto& [name, msg] : data->providers) {
             notes.append(name).append("  ").append(msg).push_back('\n');
             if (msg != "Available" && msg != "No populated cache")
                 errors.insert(name == "Docker"                                                 ? 2
@@ -300,8 +309,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             filters[i]->set_label(std::string(label) + (errors.contains(i) ? " (!)" : ""));
             ++i;
         }
-        status->set_text(data.errors ? "Some paths could not be inspected. Cleanup disabled."
-                                     : "Select a resource to inspect it.");
+        status->set_text(data->errors ? "Some paths could not be inspected. Cleanup disabled."
+                                      : "Select a resource to inspect it.");
         scan_notes = std::move(notes);
         refresh();
     }
@@ -351,7 +360,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             }
         });
     }
-    void scan() {
+    void scan(std::set<fs::path> dirty = {}) {
         if (busy) {
             worker.request_stop();
             return;
@@ -366,11 +375,13 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             start_monitor();
         }
         // This walk covers queued events. Events during the walk stay pending.
-        if (feed) feed->changed();
-        schedule.scanned(services.now());
+        if (feed && dirty.empty()) feed->changed();
+        if (rule_feed) rule_feed->changed();
+        schedule.scanned(services.now(), dirty.empty());
         chosen.clear();
-        launch([this, req = opts.request](const std::stop_token& token, const EventSink& sink) {
-            auto result = services.session.scan(req, token, sink);
+        launch([this, req = opts.request, dirty = std::move(dirty)](const std::stop_token& token,
+                                                                    const EventSink& sink) {
+            auto result = services.session.scan_shared(req, token, sink, dirty);
             return [s = std::move(result)](Controller& c) mutable { c.show(std::move(s)); };
         });
     }
@@ -404,8 +415,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         dialog = nk::Dialog::create("Inventory rules and plugins");
         dialog->set_minimum_panel_width(680);
         auto content = box();
-        content->append(
-            nk::Label::create("Choose reviewed Lua files from ~/.devsweep/rules or the command line."));
+        content->append(nk::Label::create(
+            "Choose reviewed Lua files. Saved edits to selected files trigger a rescan."));
         if (!issue.empty()) content->append(nk::Label::create(issue));
         auto& active = opts.request.rules;
         for (const auto& file : active)
@@ -437,6 +448,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         picker.connections.emplace_back(
             picker.parameters->on_text_changed().connect([this] { picker.update(*dialog); }));
         content->append(picker.parameters);
+        picker.profile->set_checked(opts.request.profile_plugins);
+        content->append(picker.profile);
         content->append(picker.validate);
         picker.results->set_horizontal_size_policy(nk::SizePolicy::Expanding);
         content->append(picker.results);
@@ -469,6 +482,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                     if (next != settings) services.settings.save_settings({settings, next});
                     settings = std::move(next);
                 }
+                if (selected != opts.request.rules) rule_feed = services.watch_rules(selected);
+                opts.request.profile_plugins = picker.profile->is_checked();
                 opts.request.rules = std::move(selected);
                 opts.request.plugin_options = std::move(options);
                 if (!opts.request.roots.empty()) scan();
@@ -498,7 +513,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         launch([this, id, req = opts.request](const std::stop_token& token, const EventSink& sink) {
             auto receipt = services.session.apply(id, {id, true}, token, sink);
             if (opts.log_json) services.diagnostics.cleanup(receipt);
-            auto after = services.session.scan(req, token, sink);
+            auto after = services.session.scan_shared(req, token, sink);
             return [after = std::move(after), receipt = std::move(receipt)](Controller& c) mutable {
                 c.filter = -1;
                 c.opts.old_only = false;
@@ -511,8 +526,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                         message += size_label(*r.before) + " → " + size_label(*r.after) + " available\n";
                     if (r.state == "Rejected")
                         for (size_t i = 0; i < c.visible.size(); ++i)
-                            if (c.data.rows[c.visible[i]].id == r.id ||
-                                c.data.rows[c.visible[i]].path == r.resource) {
+                            if (c.data->rows[c.visible[i]].id == r.id ||
+                                c.data->rows[c.visible[i]].path == r.resource) {
                                 c.table->reveal_row(i);
                                 c.selection->select(i);
                             }
@@ -525,7 +540,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     void confirm(const Plan& plan) {
         dialog = nk::Dialog::create("Review cleanup");
         auto text = text_panel("Exact cleanup scope and consequences", 17);
-        text->set_text(review(plan, data));
+        text->set_text(review(plan, *data));
         dialog->set_minimum_panel_width(760);
         dialog->set_content(text);
         dialog->add_button("Cancel", nk::DialogResponse::Cancel);
@@ -550,8 +565,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                         auto c = weak.lock();
                         if (!c || !e.sample) return;
                         auto& v = *e.sample;
-                        if (c->data.volumes.contains(v.id)) {
-                            auto& current = c->data.volumes.at(v.id);
+                        if (c->volumes.contains(v.id)) {
+                            auto& current = c->volumes.at(v.id);
                             current.available = v.available;
                             current.capacity = v.capacity;
                             c->title();
@@ -588,6 +603,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         }
         if (services.rules.rules_enabled()) {
             explicit_rules = opts.request.rules;
+            rule_feed = services.watch_rules(explicit_rules);
             rules_button = button(top, "Rules", [this] { manage_rules(); });
             rules_button->set_horizontal_size_policy(nk::SizePolicy::Fixed);
         }
@@ -600,9 +616,9 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         storage->append(usage);
         storage->append(capacity);
         next_volume = button(storage, "Next volume", [this] {
-            if (data.volumes.empty()) return;
-            auto next = data.volumes.upper_bound(volume.value_or(0));
-            volume = (next == data.volumes.end() ? data.volumes.begin() : next)->first;
+            if (volumes.empty()) return;
+            auto next = volumes.upper_bound(volume.value_or(0));
+            volume = (next == volumes.end() ? volumes.begin() : next)->first;
             title();
             if (viewing_history) show_history();
         });
@@ -664,7 +680,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             col.width = std::array{186.f, 104.f, 104.f, 98.f, 76.f, 88.f}[n];
             col.expand = n == 0 ? 1 : 0;
             col.text = [this, n](auto&, size_t i) -> std::string {
-                auto& f = data.rows[visible.at(i)];
+                auto& f = data->rows[visible.at(i)];
                 switch (n) {
                 case 0:
                     return (checked(f) ? "✓ " : "") + f.kind + "  " +
@@ -684,8 +700,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             };
             if (n >= 2 && n <= 4)
                 col.less = [this, n](auto&, size_t i, size_t j) {
-                    auto& a = data.rows[visible.at(i)];
-                    auto& b = data.rows[visible.at(j)];
+                    auto& a = data->rows[visible.at(i)];
+                    auto& b = data->rows[visible.at(j)];
                     return n == 2   ? a.allocated < b.allocated
                            : n == 3 ? a.recovery < b.recovery
                                     : a.latest > b.latest;
@@ -722,7 +738,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         detail->append(panel);
         pin = button(detail, "Pin project", [this] {
             if (!focused || busy) return;
-            auto& f = data.rows[*focused];
+            auto& f = data->rows[*focused];
             auto next = opts.request.settings;
             auto& pins = next.pins;
             if (f.pinned)
@@ -735,7 +751,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         });
         toggle = button(detail, "Add to review", [this] {
             if (!focused || busy) return;
-            auto& f = data.rows[*focused];
+            auto& f = data->rows[*focused];
             if (checked(f))
                 std::erase(chosen, f.id);
             else if (eligible(f, opts.policy))
@@ -744,7 +760,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             table->queue_redraw();
         });
         review_button = button(detail, "Review", [this] {
-            launch([this, ids = chosen, id = data.generation,
+            launch([this, ids = chosen, id = data->generation,
                     p = opts.policy](const std::stop_token& stop, const EventSink&) {
                 auto plan = services.session.preview(id, ids, p, stop);
                 if (opts.log_json) services.diagnostics.event("preview", plan.items.size(), "ready");
@@ -763,7 +779,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             if (ec != std::errc{} || p != s.data() + s.size() || v > Settings::max_target_gib)
                 throw std::runtime_error("Enter whole GiB");
             auto next = opts.request.settings;
-            for (auto& [id, _] : data.volumes)
+            for (auto& [id, _] : volumes)
                 next.targets[id] = GiB * v;
             services.settings.save_settings({opts.request.settings, next});
             opts.request.settings = std::move(next);
@@ -788,13 +804,18 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         });
         (void)app.event_loop().set_interval(1s, [weak = weak_from_this()] {
             if (auto c = weak.lock(); c && !c->busy) {
+                if (c->viewing_history || !c->chosen.empty() || (c->dialog && c->dialog->is_presented()))
+                    return;
+                if (!c->opts.request.roots.empty() && c->rule_feed && c->rule_feed->changed()) {
+                    c->scan();
+                    return;
+                }
                 if (!c->feed) return;
                 auto now = c->services.now();
-                if (c->feed->changed()) c->schedule.changed(now);
-                if (c->data.finished && !c->viewing_history && c->chosen.empty() && !c->focused &&
-                    (!c->dialog || !c->dialog->is_presented()) &&
+                c->schedule.changed(now, c->feed->take());
+                if (c->data->finished && !c->focused &&
                     c->schedule.due(now, c->feed->active(), c->opts.request))
-                    c->scan();
+                    c->scan(c->schedule.dirty(now, c->feed->active(), c->opts.request));
             }
         });
     }

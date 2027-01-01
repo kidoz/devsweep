@@ -82,6 +82,7 @@ esac
     std::ofstream(plugin) << R"(return {api_version=2,id="site",name="Site plugin",version="1.0.0",
       parameters={priority=15},markers={},detect=function(d,p) if d.name=="generated" then
         return {label="Generated site",classification="Output",score=p.priority} end end,
+      report=function(t,p) return {summary=t.matches.." site outputs"} end,
       test=function(detect,p) return p.priority==83 end})";
     opts.request.rules = {root / "rules.lua"};
     std::ofstream(opts.request.rules.front())
@@ -240,6 +241,9 @@ esac
                         find<nk::CheckBox>(dialog, "Save user file selection for --user-rules");
                     require(remember && !remember->is_checked());
                     remember->set_checked(true);
+                    auto* profile = find<nk::CheckBox>(dialog, "Profile plugin calls");
+                    require(profile && !profile->is_checked());
+                    profile->set_checked(true);
                     previous = session.snapshot().generation;
                     dialog->close(nk::DialogResponse::Accept);
                 }
@@ -254,11 +258,32 @@ esac
                 require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
                 require(application.settings().load_settings().disabled_rules ==
                         std::set<fs::path>{"extra.lua"});
-                click("Rules");
+                const auto& run = session.snapshot().plugins.at("site");
+                require(run.advice.summary == "1 site outputs" && run.calls > 0 && run.peak_bytes > 0);
+                require(find<nk::TextArea>(window.child())->text().find(run.advice.summary) !=
+                        std::string::npos);
+                previous = session.snapshot().generation;
+                std::ifstream input(plugin);
+                std::ostringstream stream;
+                stream << input.rdbuf();
+                auto code = stream.str();
+                std::string score = "score=p.priority";
+                code.replace(code.find(score), score.size(), "score=92");
+                auto replacement = root / "replacement.lua";
+                std::ofstream(replacement) << code;
+                fs::rename(replacement, plugin);
                 ++stage;
                 return;
             }
             if (stage == 8) {
+                require(
+                    std::any_of(session.snapshot().rows.begin(), session.snapshot().rows.end(),
+                                [](const auto& row) { return row.plugin && row.plugin->score == 92; }));
+                click("Rules");
+                ++stage;
+                return;
+            }
+            if (stage == 9) {
                 require(dialog && dialog->is_presented());
                 auto* site = find<nk::CheckBox>(dialog, plugin.string());
                 require(site && site->is_checked());

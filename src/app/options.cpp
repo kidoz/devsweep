@@ -25,6 +25,23 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
     auto& r = o.request;
     if (o.command == "plugins") {
         auto action = next();
+        if (action == "init" || action == "catalog" || action == "installed" || action == "install" ||
+            action == "uninstall") {
+            o.command = "packages";
+            o.package.action = action;
+            while (i < argc) {
+                auto arg = next();
+                if (arg == "--json")
+                    o.json = true;
+                else if (arg == "--log-json")
+                    o.log_json = true;
+                else if (arg.starts_with("--"))
+                    throw std::runtime_error("Unexpected package option");
+                else
+                    o.package.arguments.push_back(arg);
+            }
+            return o;
+        }
         if (action == "validate")
             o.command = "rules";
         else {
@@ -34,7 +51,7 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
             r.settings = store.load_settings();
             auto previous = r.settings;
             if (action != "list" && action != "enable" && action != "disable")
-                throw std::runtime_error("Expected plugins list, enable, disable or validate");
+                throw std::runtime_error("Unknown plugins command");
             while (i < argc) {
                 auto arg = next();
                 if (arg == "--json")
@@ -94,7 +111,9 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
         } else if (validate) {
             if (arg.starts_with('-')) throw std::runtime_error("Unknown validation option " + arg);
             add_rule_file(r.rules, arg);
-        } else if (arg == "--caches")
+        } else if (arg == "--profile-plugins" && o.command != "monitor")
+            r.profile_plugins = true;
+        else if (arg == "--caches")
             r.caches = true;
         else if (arg == "--docker")
             r.docker = true;
@@ -135,7 +154,7 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
         throw std::runtime_error("Lua inventory rules disabled in this build");
     if (user_rules || (validate && r.rules.empty())) {
         auto files = rules->user_rules();
-        if (files.empty()) throw std::runtime_error("No rules found in ~/.devsweep/rules");
+        if (files.empty()) throw std::runtime_error("No user rules or installed plugins found");
         if (validate) r.settings = store.load_settings();
         for (const auto& file : files)
             if (!r.settings.disabled_rules.contains(file.filename())) add_rule_file(r.rules, file);

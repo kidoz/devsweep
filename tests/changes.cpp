@@ -29,6 +29,20 @@ int main() try {
     if (schedule.due(now + 31s, true, request) || !schedule.due(now + 32s, true, request)) return 1;
     schedule.scanned(now + 33s);
     if (schedule.due(now + 2min, true, request)) return 1;
+    request.docker = false;
+    request.roots = {"/a", "/b"};
+    schedule.scanned(now);
+    schedule.changed(now + 1s, {false, {"/a"}});
+    schedule.changed(now + 2s, {false, {"/b"}});
+    if (schedule.dirty(now + 30s, true, request) != std::set<fs::path>{"/a", "/b"} ||
+        !schedule.dirty(now + 30s, false, request).empty())
+        return 1;
+    schedule.scanned(now + 30s, false);
+    schedule.changed(now + 40s, {false, {"/a"}});
+    if (!schedule.due(now + 6h, true, request) || !schedule.dirty(now + 6h, true, request).empty())
+        return 1;
+    schedule.changed(now + 42s);
+    if (!schedule.dirty(now + 1min, true, request).empty()) return 1;
     char path[] = "/tmp/devsweep-changes-XXXXXX";
     if (!mkdtemp(path)) return 1;
     auto root = fs::canonical(path);
@@ -55,6 +69,15 @@ int main() try {
         wait_for([&] { return feed.changed(); });
         fs::remove(root / "new/moved");
         wait_for([&] { return feed.changed(); });
+    }
+    {
+        auto a = root / "nested", b = root / "new";
+        ChangeFeed feed({a, b});
+        wait_for([&] { return feed.active(); });
+        std::ofstream(a / "only-here") << "write";
+        wait_for([&] { return feed.take().roots == std::set<fs::path>{a}; });
+        std::ofstream(b / "only-there") << "write";
+        wait_for([&] { return feed.take().roots == std::set<fs::path>{b}; });
     }
     fs::remove_all(root);
     return 0;
