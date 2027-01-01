@@ -37,6 +37,25 @@ The `node_leaves` table records relative paths, inodes, counts, sizes, fingerpri
 
 Linux reopens directories and measures outputs on every startup. It uses no cached sizes from a previous process. The source listing shortcut requires searchable folders of up to 65,536 regular entries. A nested mount or unavailable mount information disables it on Linux. Manual rescans also walk the tree. Cached preview rows have no cleanup actions. Restart measurements never authorize cleanup. Unchanged scheduling hints and manifest flags are renewed after one day instead of being rewritten on every full scan.
 
+## Cleanup receipts
+
+Open **History** in the desktop or run `devsweep history --json`. The available-space chart follows the selected volume. Receipts cover all volumes and show the time, target, tool category, outcome and reason. History returns the latest 50 receipts plus up to 50 recent uncertain receipts, with duplicates removed. The 30-day retention limit still applies.
+
+| State | What it means |
+|---|---|
+| Started | The journal entry was committed. A final result is still pending. |
+| Completed | The tool succeeded and DevSweep verified the result. |
+| Rejected or Cancelled | A check failed or cancellation arrived before dispatch. |
+| Skipped | The item was left untouched after cancellation or an earlier failure. |
+| Partial | The tool may have changed data. Execution, verification or final recording failed. |
+| Uncertain | DevSweep found an unfinished receipt after acquiring the cleanup lock. The tool may have run or may still be running. |
+
+A successful scan that records history or a history read reconciles unfinished receipts inside a database transaction. If the per-user cleanup lock is busy or unavailable, the records stay at **Started** until another check. Recovery preserves the original timestamp and measurements. It never runs a tool, changes the target, infers success from a missing path or restores deleted data. A failed final write can produce a live **Partial** result and an **Uncertain** receipt on the next check.
+
+The per-item estimate excludes blocks credited only to a group of selected hard links. The observed change is the difference between available bytes on the target volume before preflight and after the tool returns. Other writes, open files and snapshots affect both readings. A negative change means the volume has less space available. Missing readings and unknown estimates appear as `null` in JSON. Docker engine sizes stay separate from host space.
+
+DevSweep 0.11.0 stores estimates in `receipt_estimates` alongside the original seven-column `receipts` table. Older clients can still read and append receipts. Deleting a receipt during retention also deletes its estimate. Older records have no stored estimate.
+
 ## Uninstall behavior
 
 Removing the DevSweep app or Debian package leaves per-user settings and history in place.

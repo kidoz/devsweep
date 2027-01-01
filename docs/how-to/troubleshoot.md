@@ -36,6 +36,13 @@ Another process saved a preference. Reopen DevSweep and check the current pins b
 - Never retry a partial operation before rescanning.
 - Docker volumes stay protected.
 
+## A cleanup outcome is uncertain
+
+1. Open **History** or run `devsweep history`. Check the recorded time, path and reason.
+2. Check whether a cleanup tool or build is still running. Wait for it to finish. A **Started** receipt can belong to another active window.
+3. Inspect the target and run a fresh scan with the same providers enabled. Files may have changed or been recreated during the interruption.
+4. If cleanup is still appropriate, review and confirm a new plan. DevSweep keeps the original **Uncertain** receipt until it expires.
+
 ## Related
 
 - [Local state](../reference/local-state.md)

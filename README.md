@@ -6,10 +6,10 @@ See the [documentation](docs/README.md) and [changelog](CHANGELOG.md).
 
 ## Local release packages
 
-The local 0.10.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
+The local 0.11.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
 
 - **macOS** — Extract the ZIP and open `DevSweep/DevSweep.app`. Run the CLI from `DevSweep/DevSweep.app/Contents/MacOS/devsweep`. This local build is ad-hoc signed. Developer ID signing and notarization are still required for public distribution. Gatekeeper can block downloaded copies.
-- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.10.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
+- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.11.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
 
 Start with a project folder and inspect the results. Only enable Cargo metadata for projects you trust. Docker volumes are protected even when unattached. Read the cleanup rules below before confirming a plan.
 
@@ -148,13 +148,15 @@ Lua rules are opt-in. Repeat `--rules FILE` for individual scripts or use `--use
 
 `preview` cannot authorize a later invocation. `clean` scans again, shows the plan and requires its exact confirmation phrase in an interactive terminal. Plans expire after five minutes. Stop builds and other writers first. Cleanup is irreversible. DevSweep rechecks identity, contents, pins and tool scope under a per-user lock, but another program could start writing after the checks. An interrupted or failed tool may have removed some data. Inspect the receipt and renewed inventory before retrying. Ctrl+C requests cancellation.
 
+Open **History** or run `devsweep history` to compare each estimate with the observed change in available space. After an interruption, a scan or history read checks for unfinished receipts. If DevSweep can acquire the cleanup lock, it marks them **Uncertain**. Check for running tools, inspect the target and rescan before considering a new review. Recovery never repeats an operation. See [cleanup receipts](docs/reference/local-state.md#cleanup-receipts).
+
 ### Machine-readable reports
 
 Add `--json` to any CLI command for schema version 1. Standard output contains one JSON document with `schema_version` and `type`. Monitoring streams one document per line. Times are Unix seconds and sizes are bytes. Unknown measurements are null. Reports contain local paths and can include provider messages. Invalid UTF-8 bytes in filenames appear as replacement characters, so verify such paths manually.
 
 - Scans include volumes, provider status, resources, eligibility, issues and skipped counts. Check the process exit status and provider coverage before using the results.
 - Previews add a revision, item scopes, consequences and per-volume estimates. Cleanup adds outcomes and the refreshed scan when available. It still requires a terminal on stdin and stdout. The review and confirmation prompt use the terminal separately from the JSON result. Redirected and unattended cleanup requests are rejected.
-- History includes `samples` and `receipts` arrays. Request errors use type `error` with a message.
+- History includes `samples` and `receipts` arrays. Receipts and cleanup outcomes include `estimated_bytes`, `before_bytes`, `after_bytes` and signed `available_delta_bytes` (after minus before). Request errors use type `error` with a message.
 
 Use `--log-json` on the CLI or desktop for DevSweep diagnostics on standard error. Each line records a timestamp, event type, status and count, plus a provider name when applicable. Diagnostics omit resource paths and raw tool output. The CLI also emits structured progress on stderr when combining `--progress` with JSON reporting.
 
@@ -190,7 +192,8 @@ Meson runs detector fixtures, JSON report and diagnostics checks, native filesys
 
 - The normal Docker tests simulate engine responses. For a live local engine, run `python3 tests/live_docker.py ui/devsweep` separately after Meson finishes. The test creates a labeled image, an empty volume and a container it never starts. It checks protection of the volume and a newly referenced image, then confirms removal of the isolated image and clears its own fixtures. Cleanup tests share the same per-user lock as the application.
 - Under Wayland, run `dbus-run-session -- /usr/bin/python3 tests/atspi.py ui/devsweep-desktop` with AT-SPI, PyGObject and its Atspi bindings installed. This tests the live accessibility tree, focus and a filter action in a private bus session.
-- Run `python3 tests/upgrade.py OLD_CLI NEW_CLI OLD_STATIC NEW_STATIC` with the 0.7.0 and 0.10.0 executables and their respective `docs/examples/packages/static.lua` files. The test uses a temporary home directory and verifies saved options, SQLite history, an incremental plugin update and rollback before opening the profile in the older CLI again.
+- Run `python3 tests/upgrade.py OLD_CLI NEW_CLI OLD_STATIC NEW_STATIC` with the 0.7.0 and 0.11.0 executables and their respective `docs/examples/packages/static.lua` files. The test uses a temporary home directory and verifies saved options, SQLite history, an incremental plugin update and rollback before opening the profile in the older CLI again.
+- Run `python3 tests/workflows.py NEW_CLI --previous-cli OLD_CLI` with 0.11.0 and 0.10.0 to check cleanup journal upgrades and older-client writes. Workflows also kill a disposable CLI during simulated cleanup, read history while the lock is held and inject a failed final write.
 - Run `python3 tests/project_benchmark.py OLD_CLI NEW_CLI PROJECT` on an idle project to compare median elapsed and CPU time over seven paired runs. Add `--rules docs/examples/packages/static.lua` to include embedded Lua. The script uses isolated homes and checks the inventory on every run, excluding timestamps and volume statistics.
 - Run `meson test -C out --benchmark --verbose` to compare a one-file refresh with a full scan across 64 directories of 500 files each. After a warm-up, the benchmark checks seven pairs for matching results, at least 70% lower median scan time before history writes and cancellation within 250 ms. It compares the default scan with a single-worker reference, checking result parity and failing if the median traversal exceeds the reference by more than both 35% and 3 ms. It also reports end-to-end latency, SQLite write time, startup preview latency and a comparison of indexed startup versus manual scans on 32,000 source files. A slow history commit can reduce the end-to-end gain. Results depend on tree shape, disk speed and system load.
 - Run `python3 tests/million.py out/devsweep` on a machine with room for one million temporary entries to check mid-scan cancellation, the final entry count and peak RSS below 128 MiB. Add `--millions 5` for five million files or choose any whole number from 1 to 10. Use `python3 tests/million.py out/devsweep --millions 10 --mixed` to check ten million files across Node, Gradle, Maven and .NET projects. The test verifies each output path, project type, logical size and inspection status. Add `--baseline OLD_CLI` to compare inventories on the same files or `--background` to test low-priority walks. Allow enough inodes and disk space for the fixture and its metadata.
@@ -209,7 +212,7 @@ meson test -C out/release-build --print-errorlogs
 python3 packaging/package.py out/release-build out/release
 ~~~
 
-Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.10.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
+Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.11.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
 
 ### Prepare a new version
 
