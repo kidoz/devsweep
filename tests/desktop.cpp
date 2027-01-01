@@ -8,9 +8,12 @@
 #include <nk/platform/window.h>
 #include <nk/platform/window_inspector.h>
 #include <nk/widgets/button.h>
+#include <nk/widgets/chart_view.h>
 #include <nk/widgets/data_table.h>
 #include <nk/widgets/dialog.h>
+#include <nk/widgets/progress_bar.h>
 #include <nk/widgets/text_area.h>
+#include <nk/widgets/text_field.h>
 #include <source_location>
 #include <unistd.h>
 
@@ -84,6 +87,16 @@ esac
             require(table->ensure_accessible().name() == "Storage resources");
             require(find<nk::TextArea>(window.child())->text().find("go-build") == std::string::npos);
             require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
+            auto* search = find<nk::TextField>(window.child());
+            require(search && search->ensure_accessible().name() == "Filter resources");
+            search->set_text("NoDe_MoDuLeS");
+            require(table->model()->row_count() == 1);
+            search->set_text("no-such-resource");
+            require(table->model()->row_count() == 0);
+            search->set_text("");
+            require(table->model()->row_count() == 2);
+            auto* bar = find<nk::ProgressBar>(window.child());
+            require(bar && bar->fraction() >= 0 && bar->fraction() <= 1);
             click("Age filter");
             click("Show all ages");
             table->sort_by_column(2, nk::DataTableSortDirection::Descending);
@@ -107,8 +120,16 @@ esac
         } else {
             require(!fs::exists(file) && fs::exists(root / "project/package.json"));
             require(find<nk::Button>(window.child(), "Review (0)") != nullptr);
+            application.history().record_volume({99999, root, 1000000000000000ULL, 0, 0});
             click("History");
+            auto* chart = find<nk::ChartView>(window.child());
+            require(chart && chart->is_visible() && !table->is_visible() && chart->points().size() >= 2);
+            for (const auto& point : chart->points())
+                require(point.value < 1000000000000000.0 / GiB);
+            require(bool(window.inspector().capture_debug_screenshot()));
             require(find<nk::TextArea>(window.child())->text().find("Completed") != std::string::npos);
+            click("All resources");
+            require(table->is_visible() && !chart->is_visible());
             std::cout
                 << "Selection, sort, filter, modal cancellation and confirmed fixture cleanup passed\n";
             app.quit();

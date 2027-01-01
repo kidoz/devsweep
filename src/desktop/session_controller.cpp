@@ -1,9 +1,12 @@
+#include "changes.hpp"
 #include "controller.hpp"
+#include "report.hpp"
 #include "session.hpp"
 #include "state.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <nk/model/abstract_list_model.h>
 #include <nk/model/selection_model.h>
@@ -11,10 +14,12 @@
 #include <nk/platform/window.h>
 #include <nk/widgets/box.h>
 #include <nk/widgets/button.h>
+#include <nk/widgets/chart_view.h>
 #include <nk/widgets/check_box.h>
 #include <nk/widgets/data_table.h>
 #include <nk/widgets/dialog.h>
 #include <nk/widgets/label.h>
+#include <nk/widgets/progress_bar.h>
 #include <nk/widgets/text_area.h>
 #include <nk/widgets/text_field.h>
 #include <thread>
@@ -31,6 +36,11 @@ auto text_panel(std::string name, int lines) {
     panel->set_visible_rows(lines);
     panel->ensure_accessible().set_name(std::move(name));
     return panel;
+}
+std::string folded(std::string text) {
+    for (auto& c : text)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return text;
 }
 struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     nk::Application& app;
@@ -61,6 +71,16 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     int filter = -1;
     size_t epoch{};
     bool busy = false;
+    std::shared_ptr<nk::TextField> search = nk::TextField::create();
+    std::shared_ptr<nk::ProgressBar> usage = nk::ProgressBar::create();
+    std::shared_ptr<nk::Label> capacity = nk::Label::create(), chart_title = nk::Label::create();
+    std::shared_ptr<nk::ChartView> chart = nk::ChartView::create();
+    std::shared_ptr<nk::Button> next_volume;
+    std::optional<VolumeId> volume;
+    bool viewing_history{};
+    std::optional<ChangeFeed> feed;
+    using Clock = std::chrono::steady_clock;
+    RefreshSchedule schedule;
     std::jthread worker, monitor;
 
     Controller(nk::Application& app, nk::Window& window, Options o, Session& session,
@@ -111,7 +131,40 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         panel->set_text(details(f));
         controls();
     }
+    void show_history() {
+        auto records = history.read_history();
+        if (!volume && !records.samples.empty()) volume = records.samples.front().volume;
+        std::vector<nk::ChartPoint> points;
+        for (auto it = records.samples.rbegin(); it != records.samples.rend(); ++it) {
+            if (it->volume != volume) continue;
+            std::tm local{};
+            char label[32]{};
+            if (localtime_r(&it->time, &local))
+                std::strftime(label, sizeof(label), "%m/%d %H:%M:%S", &local);
+            points.push_back({label, static_cast<double>(it->available) / GiB});
+        }
+        auto heading = !volume || points.empty()
+                           ? std::string("No samples for this volume")
+                           : "Available GiB • volume " + std::to_string(*volume) + " • oldest first";
+        chart_title->set_text(heading);
+        chart->ensure_accessible().set_name(heading);
+        chart->set_points(std::move(points));
+        viewing_history = true;
+        focused.reset();
+        selection->clear();
+        table->set_visible(false);
+        chart_title->set_visible(true);
+        chart->set_visible(!chart->points().empty());
+        panel->set_text(records.text());
+        status->set_text("Choose a resource category or type in the filter to return.");
+        controls();
+    }
     void refresh() {
+        if (viewing_history) status->set_text("Select a resource to inspect it.");
+        viewing_history = false;
+        chart_title->set_visible(false);
+        chart->set_visible(false);
+        table->set_visible(true);
         focused.reset();
         selection->clear();
         table->ensure_accessible().set_name("Storage resources");
@@ -120,12 +173,19 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         table->set_model(nullptr);
         visible.clear();
         std::vector<std::string> paths;
+        const auto query = folded(std::string(search->text()));
+        auto matches = [&](const std::string& value) {
+            return folded(value).find(query) != std::string::npos;
+        };
         for (size_t i = 0; i < data.rows.size(); ++i) {
             auto& f = data.rows[i];
             if (filter == 4 ? eligible(f, opts.policy) : (filter >= 0 && int(f.category) != filter))
                 continue;
-            if (opts.old_only &&
-                (!f.latest || f.latest > std::time(nullptr) - 86400LL * opts.policy.days))
+            if (!matches_age(f, opts)) continue;
+            if (!query.empty() && !matches(f.kind) && !matches(f.path.string()) &&
+                !matches(f.status() == "Review" && !eligible(f, opts.policy) ? "Recent" : f.status()) &&
+                std::none_of(f.owners.begin(), f.owners.end(),
+                             [&](const auto& owner) { return matches(owner.string()); }))
                 continue;
             visible.push_back(i);
             paths.push_back(display(f.path.string()));
@@ -136,12 +196,21 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         controls();
     }
     void title() {
-        std::string text;
-        for (auto& [_, v] : data.volumes)
-            text += summary(v) + "\n";
-        if (!text.empty()) {
-            text.pop_back();
-            header->set_text(text);
+        next_volume->set_visible(data.volumes.size() > 1);
+        usage->set_visible(!data.volumes.empty());
+        capacity->set_visible(!data.volumes.empty());
+        if (!data.volumes.empty()) {
+            if (!volume || !data.volumes.contains(*volume)) volume = data.volumes.begin()->first;
+            const auto& v = data.volumes.at(*volume);
+            header->set_text(summary(v));
+            double used = v.capacity ? 1.0 - static_cast<double>(std::min(v.capacity, v.available)) /
+                                                 static_cast<double>(v.capacity)
+                                     : 0;
+            usage->set_fraction(static_cast<float>(used));
+            auto label = std::to_string(static_cast<unsigned>(used * 100)) + "% used • " +
+                         size_label(v.capacity) + " total";
+            usage->ensure_accessible().set_name(label);
+            capacity->set_text(label);
         }
         if (data.finished)
             coverage->set_text((filter < 0 ? "All resources" : std::string(filters[filter]->label())) +
@@ -153,6 +222,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                                std::to_string((std::time(nullptr) - data.finished) / 60) + " min ago");
     }
     void show(Snapshot s) {
+        if (opts.log_json) diagnose(s);
         if (s.interrupted) {
             status->set_text("Interrupted. Previous results retained. Scan again before review.");
             for (auto& [name, msg] : s.providers)
@@ -217,7 +287,12 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                 };
                 post(job(token, progress), true);
             } catch (const std::exception& e) {
-                post([msg = std::string(e.what())](Controller& c) { c.status->set_text(msg); }, true);
+                post(
+                    [msg = std::string(e.what())](Controller& c) {
+                        if (c.opts.log_json) diagnostic("operation", "error");
+                        c.status->set_text(msg);
+                    },
+                    true);
             }
         });
     }
@@ -235,6 +310,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             header->set_visible(true);
             start_monitor();
         }
+        schedule.scanned(Clock::now());
         chosen.clear();
         launch([this, req = opts.request](const std::stop_token& token, const EventSink& sink) {
             auto result = session.scan(req, token, sink);
@@ -245,6 +321,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         chosen.clear();
         launch([this, id, req = opts.request](const std::stop_token& token, const EventSink& sink) {
             auto receipt = session.apply(id, {id, true}, token, sink);
+            if (opts.log_json) diagnose(receipt);
             auto after = session.scan(req, token, sink);
             return [after = std::move(after), receipt = std::move(receipt)](Controller& c) mutable {
                 c.filter = -1;
@@ -286,9 +363,11 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         dialog->present(window);
     }
     void start_monitor() {
+        feed.emplace(opts.request.roots);
         monitor = std::jthread(
             [this, weak = weak_from_this(), roots = opts.request.roots](const std::stop_token& token) {
                 session.monitor({roots}, token, [&](Event e) {
+                    if (opts.log_json) diagnostic("monitor", e.sample ? e.message.c_str() : "error");
                     app.event_loop().post([weak, e = std::move(e)] {
                         auto c = weak.lock();
                         if (!c || !e.sample) return;
@@ -333,6 +412,21 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         scan_button->set_horizontal_size_policy(nk::SizePolicy::Fixed);
         scan_button->add_style_class("suggested");
         root->append(top);
+        auto storage = box(nk::Orientation::Horizontal);
+        usage->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        storage->append(usage);
+        storage->append(capacity);
+        next_volume = button(storage, "Next volume", [this] {
+            if (data.volumes.empty()) return;
+            auto next = data.volumes.upper_bound(volume.value_or(0));
+            volume = (next == data.volumes.end() ? data.volumes.begin() : next)->first;
+            title();
+            if (viewing_history) show_history();
+        });
+        usage->set_visible(false);
+        capacity->set_visible(false);
+        next_volume->set_visible(false);
+        root->append(storage);
         root->append(coverage);
         root->append(alert);
         auto body = box(nk::Orientation::Horizontal);
@@ -354,7 +448,9 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             refresh();
         });
         days->set_tooltip("Only resources unchanged for " + std::to_string(opts.policy.days) + " days");
-        button(side, "History", [this] { panel->set_text(history.read_history()); });
+        button(side, "History", [this] {
+            if (!busy) show_history();
+        });
         side->append(nk::Label::create("Include in scan"));
         auto provider = [&](std::string label, bool& enabled) {
             auto check = nk::CheckBox::create(std::move(label));
@@ -419,7 +515,23 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             if (!selection->selected_rows().empty()) focus(*selection->selected_rows().begin());
         }));
         connections.emplace_back(table->on_row_activated().connect([this](size_t i) { focus(i); }));
-        body->append(table);
+        auto center = box();
+        center->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        center->set_vertical_size_policy(nk::SizePolicy::Expanding);
+        search->set_placeholder("Filter by type, path, owner or status");
+        search->ensure_accessible().set_name("Filter resources");
+        search->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        connections.emplace_back(
+            search->on_text_changed().connect([this](std::string_view) { refresh(); }));
+        center->append(search);
+        center->append(table);
+        chart->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        chart->set_vertical_size_policy(nk::SizePolicy::Expanding);
+        chart->set_visible(false);
+        chart_title->set_visible(false);
+        center->append(chart_title);
+        center->append(chart);
+        body->append(center);
         auto detail = box();
         detail->append(nk::Label::create("Details"));
         detail->set_vertical_size_policy(nk::SizePolicy::Expanding);
@@ -450,6 +562,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             launch([this, ids = chosen, id = data.generation,
                     p = opts.policy](const std::stop_token& stop, const EventSink&) {
                 auto plan = session.preview(id, ids, p, stop);
+                if (opts.log_json) diagnostic("preview", "ready", plan.items.size());
                 return [plan = std::move(plan)](Controller& c) { c.confirm(plan); };
             });
         });
@@ -484,10 +597,16 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             start_monitor();
         }
         (void)app.event_loop().set_interval(1min, [weak = weak_from_this()] {
+            if (auto c = weak.lock(); c && !c->busy) c->title();
+        });
+        (void)app.event_loop().set_interval(1s, [weak = weak_from_this()] {
             if (auto c = weak.lock(); c && !c->busy) {
-                c->title();
-                if (c->data.finished && std::time(nullptr) - c->data.finished > 1800 &&
-                    c->chosen.empty() && !c->focused && (!c->dialog || !c->dialog->is_presented()))
+                if (!c->feed) return;
+                auto now = Clock::now();
+                if (c->feed->changed()) c->schedule.changed(now);
+                if (c->data.finished && !c->viewing_history && c->chosen.empty() && !c->focused &&
+                    (!c->dialog || !c->dialog->is_presented()) &&
+                    c->schedule.due(now, c->feed->active(), c->opts.request))
                     c->scan();
             }
         });

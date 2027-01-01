@@ -52,6 +52,7 @@ class Accessibility(unittest.TestCase):
         self.wait_for(Atspi.Role.APPLICATION, "DevSweep")
         self.wait_for(Atspi.Role.TABLE, "Storage resources")
         self.wait_for(Atspi.Role.ENTRY, "Target available GiB")
+        self.wait_for(Atspi.Role.ENTRY, "Filter resources")
         review = self.wait_for(Atspi.Role.PUSH_BUTTON, "Review (0)")
         self.assertFalse(review.get_state_set().contains(Atspi.StateType.ENABLED))
         age = self.wait_for(Atspi.Role.PUSH_BUTTON, "Age filter")
