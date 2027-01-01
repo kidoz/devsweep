@@ -1,5 +1,6 @@
 return {
   api_version = 1,
+  incremental = true,
   markers = {"package.json", "svelte.config.js", "generated", "types"},
   detect = function(d)
     if d.name == ".svelte-kit" and d.parent_files["package.json"]

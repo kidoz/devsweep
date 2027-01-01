@@ -3,6 +3,7 @@ return {
   id = "site",
   name = "Static site output",
   version = "1.0.0",
+  incremental = true,
   markers = {"site.toml", "index.html", "assets"},
   parameters = {folder = "public", require_assets = true, priority = 60},
 

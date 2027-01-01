@@ -1,5 +1,6 @@
 return {
   api_version = 1,
+  incremental = true,
   markers = {"package.json", "vite.config.ts", "vite.config.js", "index.html", "assets"},
   detect = function(d)
     if d.name == "dist" and d.parent_files["package.json"]
