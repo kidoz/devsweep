@@ -25,7 +25,7 @@ struct WalkControl {
     BranchRefresh* branches{};
     size_t report_batch{256};
     ManifestCache* manifests{};
-    bool parallel_metadata{};
+    unsigned metadata_workers{1};
 };
 Inventory scan(const fs::path&, const std::stop_token& = {}, WalkControl = {},
                const std::set<fs::path>& excluded = {}, RuleSet* rules = nullptr);

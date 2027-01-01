@@ -597,8 +597,8 @@ struct Walker {
         // Classification needs all sibling markers. Inside a measured output
         // we can yield after each batch, reusing the reader buffer for children.
         auto status =
-            reader.read(frame.dir.get(), frame.here.status, stop, frame.cursor,
-                        control.parallel_metadata, visit, [&] { return active && !children.empty(); });
+            reader.read(frame.dir.get(), frame.here.status, stop, frame.cursor, control.metadata_workers,
+                        visit, [&] { return active && !children.empty(); });
         if (status == DirectoryReader::Result::Error) error(path);
         frame.done = status != DirectoryReader::Result::More;
         if (!active && !stop.stop_requested()) {

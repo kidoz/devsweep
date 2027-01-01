@@ -149,11 +149,20 @@ inline constexpr size_t max_rule_files = 16;
 inline constexpr int rule_api_version = 1;
 inline constexpr int plugin_api_version = 2;
 struct ScanLimits {
+#ifdef __linux__
+    static constexpr unsigned max_workers = 4;
+#else
+    static constexpr unsigned max_workers = 2;
+#endif
     unsigned workers{2};
     unsigned entries_per_second{};
     unsigned lua_kib{1024};
     unsigned cache_dirs{};
     bool adaptive{}, background{};
+    bool parallel_background(unsigned cpus, double load_per_cpu, bool cpu_pressure,
+                             bool io_pressure) const {
+        return workers > 1 && cpus > 1 && load_per_cpu < 0.75 && !cpu_pressure && !io_pressure;
+    }
     unsigned rate_for(double load_per_cpu, bool cpu_pressure = false, bool io_pressure = false) const {
         if (!adaptive || (load_per_cpu < 0.75 && !cpu_pressure && !io_pressure))
             return entries_per_second;

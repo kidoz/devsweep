@@ -352,10 +352,12 @@ struct LocalStore::SnapshotWriter : Database {
 namespace {
 // Remove obsolete keys without rewriting the unchanged portion of the index.
 enum class IndexTable : std::uint8_t { Hints, Leaves };
-void remove_missing(Database& db, const std::string& root, IndexTable table,
-                    const std::set<std::string_view>& keep) {
-    auto select = table == IndexTable::Hints ? "SELECT relative FROM directory_hints WHERE root=?"
-                                             : "SELECT relative FROM node_leaves WHERE root=?";
+using PendingIndex = std::map<std::string_view, const DirectorySummary*>;
+void reconcile_index(Database& db, const std::string& root, IndexTable table, PendingIndex& pending) {
+    auto select =
+        table == IndexTable::Hints
+            ? "SELECT relative,inode,ts>=strftime('%s','now','-1 day') FROM directory_hints WHERE root=?"
+            : "SELECT relative FROM node_leaves WHERE root=?";
     sqlite3_stmt* query{};
     if (sqlite3_prepare_v2(db.db, select, -1, &query, nullptr) != SQLITE_OK)
         throw std::runtime_error("Cannot query directory index");
@@ -366,7 +368,14 @@ void remove_missing(Database& db, const std::string& root, IndexTable table,
     int rc;
     while ((rc = sqlite3_step(query)) == SQLITE_ROW) {
         auto key = reinterpret_cast<const char*>(sqlite3_column_text(query, 0));
-        if (key && !keep.contains(key)) stale.emplace_back(key);
+        if (!key) continue;
+        auto found = pending.find(key);
+        if (found == pending.end()) {
+            stale.emplace_back(key);
+        } else if (table == IndexTable::Hints && sqlite3_column_int(query, 2)) {
+            auto inode = reinterpret_cast<const char*>(sqlite3_column_text(query, 1));
+            if (inode && std::to_string(found->second->inode) == inode) pending.erase(found);
+        }
     }
     if (rc != SQLITE_DONE) throw std::runtime_error("Cannot read directory index");
     if (stale.empty()) return;
@@ -379,7 +388,7 @@ void remove_missing(Database& db, const std::string& root, IndexTable table,
 
 #ifdef __APPLE__
 void save_leaves(Database& db, const Snapshot& s, const std::string& root, const DirectoryIndex* index) {
-    std::set<std::string_view> keep;
+    PendingIndex keep;
     size_t entries = 0;
     if (index && s.restart.cursor) {
         for (const auto& [key, leaf] : *index) {
@@ -387,12 +396,12 @@ void save_leaves(Database& db, const Snapshot& s, const std::string& root, const
                 leaf.recorded != leaf.entries || leaf.entries < 64 || root.size() + key.size() > 1024)
                 continue;
             entries += leaf.entries;
-            keep.insert(key);
+            keep.emplace(key, &leaf);
             if (keep.size() == 4096) break;
         }
     }
     if (entries < restart_min_entries) keep.clear();
-    remove_missing(db, root, IndexTable::Leaves, keep);
+    reconcile_index(db, root, IndexTable::Leaves, keep);
     if (keep.empty()) {
         db.run("DELETE FROM node_checkpoints WHERE root=?", {root});
         return;
@@ -408,8 +417,8 @@ void save_leaves(Database& db, const Snapshot& s, const std::string& root, const
         "latest=excluded.latest "
         "WHERE inode<>excluded.inode OR entries<>excluded.entries OR logical<>excluded.logical OR "
         "allocated<>excluded.allocated OR fingerprint<>excluded.fingerprint OR latest<>excluded.latest");
-    for (auto key : keep) {
-        const auto& leaf = index->find(key)->second;
+    for (auto [key, summary] : keep) {
+        const auto& leaf = *summary;
         save.run({root, std::string(key), std::to_string(leaf.inode), std::to_string(leaf.entries),
                   std::to_string(leaf.logical), std::to_string(leaf.allocated),
                   std::to_string(leaf.fingerprint), std::to_string(leaf.latest)});
@@ -434,42 +443,49 @@ bool insert_snapshot(Database& db, const Snapshot& s) {
     if (s.summaries.size() == 1 && s.indexed_rules.empty() && !s.errors && !s.interrupted) {
         // Keep only a pointer into existing history, never a second copy of the tree.
         const auto& root = s.summaries.begin()->second.identity;
+        // Drop obsolete manifest flags as soon as the same verified root has
+        // a complete replacement inventory. Leave history and receipts intact.
+        if (!s.reused_directories)
+            db.run("DELETE FROM node_cache WHERE path IN (SELECT f.path FROM inventory_cache c "
+                   "JOIN findings f ON f.scan=c.scan WHERE c.root=? AND c.device=? AND c.inode=? "
+                   "AND f.kind='Node' EXCEPT SELECT path FROM findings WHERE scan=? AND kind='Node')",
+                   {root.root.string(), std::to_string(root.volume), std::to_string(root.inode), id});
         db.run("INSERT OR REPLACE INTO inventory_cache VALUES(?,?,?,?)",
                {root.root.string(), std::to_string(root.volume), std::to_string(root.inode), id});
         // Persist only wide directories during complete walks. Watched
         // refreshes should not rewrite a large index for a single edit.
         if (!s.reused_directories) {
             const auto& index = s.summaries.begin()->second.index;
-            std::set<std::string_view> keep;
+            PendingIndex pending;
 #ifdef __APPLE__
             save_leaves(db, s, root.root.native(), index.get());
 #endif
             if (index) {
-                Statement save(
-                    db.db,
-                    "INSERT INTO directory_hints VALUES(?,?,?,strftime('%s','now')) "
-                    "ON CONFLICT(root,relative) DO UPDATE SET inode=excluded.inode,ts=excluded.ts "
-                    "WHERE inode<>excluded.inode OR ts<strftime('%s','now','-1 day')");
-#ifdef __APPLE__
-                // Bulk reads also help file-heavy directories below the
-                // default 1 KiB directory-size cutoff on APFS.
-                constexpr size_t minimum_files = 16;
-#else
-                constexpr size_t minimum_files = 64;
-#endif
                 for (const auto& [relative, dir] : *index) {
+#ifdef __APPLE__
+                    constexpr size_t minimum_files = 16;
+#else
+                    const size_t minimum_files =
+                        !dir.measured && dir.regular_files == dir.entries ? 8 : 64;
+#endif
                     if (dir.regular_files < minimum_files ||
                         root.root.native().size() + relative.size() > 1024)
                         continue;
-                    save.run({root.root.string(), relative, std::to_string(dir.inode)});
-                    keep.insert(relative);
-                    if (keep.size() == 4096) break;
+                    pending.emplace(relative, &dir);
+                    if (pending.size() == 4096) break;
                 }
             }
-            remove_missing(db, root.root.native(), IndexTable::Hints, keep);
-            if (!keep.empty())
+            reconcile_index(db, root.root.native(), IndexTable::Hints, pending);
+            if (!pending.empty()) {
+                Statement save(
+                    db.db,
+                    "INSERT INTO directory_hints VALUES(?,?,?,strftime('%s','now')) "
+                    "ON CONFLICT(root,relative) DO UPDATE SET inode=excluded.inode,ts=excluded.ts");
+                for (auto [relative, dir] : pending)
+                    save.run({root.root.string(), std::string(relative), std::to_string(dir->inode)});
                 db.run("DELETE FROM directory_hints WHERE rowid IN (SELECT rowid FROM "
                        "directory_hints ORDER BY rowid DESC LIMIT -1 OFFSET 4096)");
+            }
         }
         if (!s.node_evidence.empty()) {
             Statement save(db.db,

@@ -71,8 +71,9 @@ struct PerformanceForm {
         }
         result.adaptive = adaptive->is_checked();
         result.background = background->is_checked();
-        if (result.workers < 1 || result.workers > 2 || result.entries_per_second > 1000000 ||
-            result.lua_kib < 64 || result.lua_kib > 1024 || result.cache_dirs > 65536)
+        if (result.workers < 1 || result.workers > ScanLimits::max_workers ||
+            result.entries_per_second > 1000000 || result.lua_kib < 64 || result.lua_kib > 1024 ||
+            result.cache_dirs > 65536)
             return {};
         return result;
     }
@@ -489,9 +490,10 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         }
         const std::array values{limits.workers, limits.entries_per_second, limits.lua_kib,
                                 limits.cache_dirs};
-        const std::array labels{"Volume workers (1–2)", "Entries per second (0–1000000, 0 unlimited)",
-                                "Lua heap per rule in KiB (64–1024)",
-                                "Cached directories (0–65536, 0 off)"};
+        const std::array labels{
+            ScanLimits::max_workers == 4 ? "Scan workers (1–4)" : "Volume workers (1–2)",
+            "Entries per second (0–1000000, 0 unlimited)", "Lua heap per rule in KiB (64–1024)",
+            "Cached directories (0–65536, 0 off)"};
         for (size_t i = 0; i < values.size(); ++i) {
             auto row = box(nk::Orientation::Horizontal);
             auto title = nk::Label::create(labels[i]);

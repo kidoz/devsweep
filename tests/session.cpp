@@ -18,6 +18,14 @@ int main() try {
     ScanLimits limits;
     require(!limits.rate_for(2));
     require(!limits.rate_for(0.1, true, true));
+    require(limits.parallel_background(2, 0.74, false, false));
+    require(!limits.parallel_background(2, 0.75, false, false));
+    require(!limits.parallel_background(1, 0.1, false, false));
+    require(!limits.parallel_background(2, 0.1, true, false));
+    require(!limits.parallel_background(2, 0.1, false, true));
+    limits.workers = 1;
+    require(!limits.parallel_background(2, 0.1, false, false));
+    limits.workers = 2;
     limits.adaptive = true;
     require(limits.rate_for(0.1, true, false) == 20000 && limits.rate_for(0.1, false, true) == 5000 &&
             limits.rate_for(0.8, true, true) == 5000);

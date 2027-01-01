@@ -16,8 +16,11 @@
 #include <sys/attr.h>
 #include <sys/vnode.h>
 #else
+#include "core.hpp"
 #include "pressure.hpp"
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <linux/stat.h>
@@ -61,17 +64,21 @@ struct OpenDirectoryInfo {
 class WorkerCapacity {
     using Clock = std::chrono::steady_clock;
     Clock::time_point next{};
-    bool available{};
+    unsigned available{1};
 
   public:
-    bool spare() {
+    unsigned limit() {
         auto now = Clock::now();
         if (now >= next) {
             next = now + std::chrono::seconds(1);
             cpu_set_t cpus{};
             auto pressure = Pressure::sample();
-            available = (sched_getaffinity(0, sizeof(cpus), &cpus) || CPU_COUNT(&cpus) > 1) &&
-                        !pressure.cpu && !pressure.io;
+            available = 1;
+            if (!pressure.cpu && !pressure.io) {
+                available = sched_getaffinity(0, sizeof(cpus), &cpus)
+                                ? 2U
+                                : std::max(1U, unsigned(CPU_COUNT(&cpus)));
+            }
         }
         return available;
     }
@@ -85,17 +92,29 @@ class MetadataBatch {
         struct stat status;
         bool valid;
     };
-    std::array<Entry, 256> entries;
+    std::array<Entry, 512> entries;
+    std::atomic_size_t next{};
     size_t count{};
     int fd{};
-    std::binary_semaphore start{0}, finished{0};
     std::stop_token stop;
-    std::jthread worker;
+    struct Helper {
+        std::binary_semaphore start{0}, finished{0};
+        std::jthread thread;
+    };
+    std::array<Helper, ScanLimits::max_workers - 1> helpers{};
 
-    void lookup(size_t begin, size_t end) {
-        for (auto i = begin; i < end && !stop.stop_requested(); ++i) {
-            auto& e = entries[i];
-            e.valid = fstatat(fd, e.name, &e.status, AT_SYMLINK_NOFOLLOW) == 0;
+    // Slow and cached lookups can occur in the same directory. Claim small
+    // runs to share the slower part of a batch across the available workers.
+    void lookup() {
+        constexpr size_t chunk = 16;
+        while (!stop.stop_requested()) {
+            auto begin = next.fetch_add(chunk, std::memory_order_relaxed);
+            if (begin >= count) break;
+            auto end = std::min(count, begin + chunk);
+            for (auto i = begin; i < end && !stop.stop_requested(); ++i) {
+                auto& e = entries[i];
+                e.valid = fstatat(fd, e.name, &e.status, AT_SYMLINK_NOFOLLOW) == 0;
+            }
         }
     }
 
@@ -111,26 +130,37 @@ class MetadataBatch {
         return true;
     }
     bool full() const { return count == entries.size(); }
-    void flush(auto& visit) {
+    void flush(auto& visit, unsigned workers) {
         if (!count) return;
-        if (count >= 64 && !worker.joinable()) {
-            try {
-                worker = std::jthread([this] {
-                    for (;;) {
-                        start.acquire();
-                        if (!count) return;
-                        lookup(0, count / 2);
-                        finished.release();
-                    }
-                });
-            } catch (const std::system_error&) {
-                // A thread quota must not prevent a complete serial walk.
+        // The calling thread participates. Use at least 32 names per worker.
+        const auto limit = std::min({workers, ScanLimits::max_workers, unsigned(count / 32)});
+        unsigned active = 0;
+        while (active + 1 < limit) {
+            auto& helper = helpers[active];
+            if (!helper.thread.joinable()) {
+                try {
+                    helper.thread = std::jthread([this, &helper] {
+                        for (;;) {
+                            helper.start.acquire();
+                            if (!count) return;
+                            lookup();
+                            helper.finished.release();
+                        }
+                    });
+                } catch (const std::system_error&) {
+                    // A thread quota must not prevent a complete walk.
+                    break;
+                }
             }
+            ++active;
         }
-        if (count >= 64 && worker.joinable()) {
-            start.release();
-            lookup(count / 2, count);
-            finished.acquire();
+        if (active) {
+            next.store(0, std::memory_order_relaxed);
+            for (unsigned i = 0; i < active; ++i)
+                helpers[i].start.release();
+            lookup();
+            for (unsigned i = 0; i < active; ++i)
+                helpers[i].finished.acquire();
             if (stop.stop_requested()) {
                 count = 0;
                 return;
@@ -147,7 +177,8 @@ class MetadataBatch {
     }
     ~MetadataBatch() {
         count = 0;
-        if (worker.joinable()) start.release();
+        for (auto& helper : helpers)
+            if (helper.thread.joinable()) helper.start.release();
     }
 };
 #endif
@@ -238,9 +269,9 @@ class DirectoryReader {
         enum class Mode : std::uint8_t { Initial, Bulk, Single } mode = Mode::Initial;
     };
     Result read(DIR* dir, const struct stat& here, const std::stop_token& stop, Cursor& cursor,
-                bool parallel, auto visit, auto yield) {
+                unsigned workers, auto visit, auto yield) {
 #ifdef __APPLE__
-        (void)parallel;
+        (void)workers;
         // A cursor belongs to one open descriptor. Never replay a partial bulk read.
         if ((cursor.wide || here.st_size >= 1024) && cursor.mode != Cursor::Mode::Single) {
             if (!buffer) buffer = std::make_unique<char[]>(capacity);
@@ -265,13 +296,12 @@ class DirectoryReader {
             }
         }
 #else
-        (void)here;
         // Cheap cached metadata is faster serially. Sample a contiguous run
         // before spending the spare worker slot. A known wide directory
         // needs a shorter sample, but still gets a live latency check.
-        const unsigned sample = cursor.wide ? 16 : 64;
+        const unsigned sample = cursor.wide || (batch && here.st_size > 4096) ? 16 : 64;
         unsigned regular = 0;
-        bool split = false;
+        bool parallel = workers > 1, split = false;
         using Clock = std::chrono::steady_clock;
         Clock::time_point started{};
 #endif
@@ -281,7 +311,7 @@ class DirectoryReader {
             if (!entry) {
                 auto result = errno == 0 ? Result::Done : Result::Error;
 #ifdef __linux__
-                if (split) batch->flush(visit);
+                if (split) batch->flush(visit, std::min(workers, capacity.limit()));
 #endif
                 return result;
             }
@@ -293,7 +323,7 @@ class DirectoryReader {
                     if (!regular) started = Clock::now();
                     if (regular++ == sample) {
                         split = Clock::now() - started >= std::chrono::microseconds(3 * sample) &&
-                                capacity.spare();
+                                capacity.limit() > 1;
                         if (split) {
                             if (!batch) batch = std::make_unique<MetadataBatch>();
                             batch->open(dirfd(dir), stop);
@@ -303,12 +333,12 @@ class DirectoryReader {
                 if (split) {
                     if (file && batch->append(entry->d_name)) {
                         if (batch->full()) {
-                            batch->flush(visit);
-                            if (!capacity.spare()) parallel = split = false;
+                            batch->flush(visit, std::min(workers, capacity.limit()));
+                            if (capacity.limit() <= 1) parallel = split = false;
                         }
                         continue;
                     }
-                    batch->flush(visit);
+                    batch->flush(visit, std::min(workers, capacity.limit()));
                 }
             }
             // Link targets are never inspected. DT_UNKNOWN still uses fstatat.

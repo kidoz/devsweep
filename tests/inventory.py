@@ -43,7 +43,11 @@ class Inventory(unittest.TestCase):
                             for line in paced.stderr.splitlines()))
         self.assertEqual(normal["resources"], limited["resources"])
         self.assertEqual(limited["entries"], 26)
-        for flag, value in (("--scan-workers", "0"), ("--scan-workers", "3"),
+        maximum = 4 if sys.platform == "linux" else 2
+        for workers in range(2, maximum + 1):
+            report = json.loads(subprocess.check_output([*command, "--scan-workers", str(workers)]))
+            self.assertEqual(normal["resources"], report["resources"])
+        for flag, value in (("--scan-workers", "0"), ("--scan-workers", str(maximum + 1)),
                             ("--scan-rate", "1000001"), ("--scan-rate", "-1"),
                             ("--lua-memory-kib", "63"), ("--lua-memory-kib", "1025")):
             result = subprocess.run([*command, flag, value], check=False, capture_output=True)

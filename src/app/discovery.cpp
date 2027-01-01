@@ -41,6 +41,7 @@ struct RuleCache {
     };
     std::vector<std::shared_ptr<const Detector>> detectors;
     size_t hits{}, deferred{};
+    bool transient{};
 };
 
 namespace {
@@ -51,6 +52,13 @@ class CachedDetector final : public InventoryRules {
     std::unique_ptr<InventoryRules> runtime;
     std::shared_ptr<RuleCache::Detector> changed;
     bool hit{}, bound{};
+    // Reserve part of a single-walk budget for late recurring inputs.
+    // Persistent caches keep their full copy-on-write index across walks.
+    struct Recent {
+        RuleCache::Input input;
+        std::shared_ptr<const Detection> result;
+    };
+    std::vector<Recent> recent;
 
   public:
     CachedDetector(RuleCache& cache, size_t limit, std::shared_ptr<const RuleCache::Detector> previous,
@@ -86,12 +94,27 @@ class CachedDetector final : public InventoryRules {
         const auto& saved = cache.detectors[slot];
         hit = false;
         // Pure detectors can share identical inputs in this walk too.
-        const auto bucket = std::hash<std::string_view>{}(name) % saved->results.size();
+        const auto hash = std::hash<std::string_view>{}(name);
+        const auto bucket = hash % saved->results.size();
         if (const auto& page = saved->results[bucket]) {
             if (auto it = page->find(key); it != page->end()) {
                 hit = true;
                 ++cache.hits;
                 return it->second ? *it->second : Detection{};
+            }
+        }
+        const auto window = cache.transient ? limit / 8 : 0;
+        Recent* entry = nullptr;
+        if (window && saved->count >= limit - window) {
+            if (recent.empty()) recent.resize(window);
+            auto index = hash;
+            for (auto mask : {here.files, here.directories, parent.files, parent.directories})
+                index = index * 31 + mask;
+            entry = &recent[index % window];
+            if (entry->input == key) {
+                hit = true;
+                ++cache.hits;
+                return entry->result ? *entry->result : Detection{};
             }
         }
         if (!runtime) {
@@ -103,7 +126,10 @@ class CachedDetector final : public InventoryRules {
             bound = true;
         }
         auto result = runtime->detect(name, here, parent);
-        if (saved->count < limit) {
+        if (entry) {
+            entry->input = key;
+            entry->result = result.label.empty() ? nullptr : std::make_shared<const Detection>(result);
+        } else if (saved->count < limit) {
             if (!changed) {
                 changed = std::make_shared<RuleCache::Detector>(*saved);
                 cache.detectors[slot] = changed;
@@ -136,6 +162,22 @@ bool lower_priority() {
 #endif
 }
 
+struct SystemLoad {
+    unsigned cpus = std::max(1U, std::thread::hardware_concurrency());
+    double per_cpu{};
+    bool cpu{}, io{};
+
+    SystemLoad() {
+        double load{};
+        if (getloadavg(&load, 1) == 1) per_cpu = load / cpus;
+#ifdef __linux__
+        auto pressure = Pressure::sample();
+        cpu = pressure.cpu;
+        io = pressure.io;
+#endif
+    }
+};
+
 // Both volume workers reserve entries on one clock. Permit up to 10 ms of
 // batching so high rates do not turn every entry into a timer wakeup.
 class ScanPacer {
@@ -154,15 +196,8 @@ class ScanPacer {
         unsigned rate = limits.entries_per_second;
         if (limits.adaptive) {
             if (now >= sample_at) {
-                double load{};
-                if (getloadavg(&load, 1) != 1) load = 0;
-                auto per_cpu = load / std::max(1U, std::thread::hardware_concurrency());
-#ifdef __linux__
-                auto pressure = Pressure::sample();
-                adaptive_rate = limits.rate_for(per_cpu, pressure.cpu, pressure.io);
-#else
-                adaptive_rate = limits.rate_for(per_cpu);
-#endif
+                const SystemLoad load;
+                adaptive_rate = limits.rate_for(load.per_cpu, load.cpu, load.io);
                 sample_at = now + 1s;
             }
             rate = adaptive_rate;
@@ -325,6 +360,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                         reusable ? std::min<size_t>(cache_limit, 4096 / s.roots.size()) : 256;
                     const size_t budget = sources.empty() ? 0 : slots / sources.size();
                     auto decisions = budget ? std::make_shared<RuleCache>() : nullptr;
+                    if (decisions) decisions->transient = !reusable;
                     auto previous_rules = incremental ? prior->summaries.at(root).decisions : nullptr;
                     RuleSet rules(req.plugin_options, req.profile_plugins);
                     bool independent = true;
@@ -360,9 +396,9 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                         rules.issues.push_back(error);
                     BranchRefresh branches;
                     auto project = control;
-                    // A second metadata worker uses the unused volume slot only.
-                    project.parallel_metadata = work.size() == 1 && req.limits.workers > 1 &&
-                                                !req.limits.background && !project.pace;
+                    // Only a single unpaced foreground volume can use extra lookup threads.
+                    if (work.size() == 1 && !req.limits.background && !project.pace)
+                        project.metadata_workers = req.limits.workers;
                     ManifestCache manifests;
 #ifdef HAVE_SQLITE
                     if (reusable && cache_limit && s.roots.size() == 1 && sources.empty()) {
@@ -489,7 +525,10 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
     if (req.limits.background) {
         std::jthread first(worker);
         if (work.size() > 1 && req.limits.workers > 1) {
-            std::jthread second(worker);
+            const SystemLoad load;
+            if (req.limits.parallel_background(load.cpus, load.per_cpu, load.cpu, load.io)) {
+                std::jthread second(worker);
+            }
         }
     } else if (work.size() > 1 && req.limits.workers > 1) {
         std::jthread first(worker);

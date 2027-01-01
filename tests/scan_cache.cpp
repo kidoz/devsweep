@@ -70,14 +70,38 @@ int main() try {
             for (auto op : {"INSERT", "UPDATE", "DELETE"})
                 sql(std::string("CREATE TRIGGER audit_") + table + op + " AFTER " + op + " ON " + table +
                     " BEGIN SELECT RAISE(ABORT,'unchanged key'); END");
+        sql("CREATE TRIGGER audit_attempt BEFORE INSERT ON directory_hints "
+            "BEGIN SELECT RAISE(ABORT,'unchanged hint attempted'); END");
         Application repeat;
         auto same = repeat.session().scan_shared(req);
         require(!same->errors && !same->providers.contains("History"));
         for (auto table : {"directory_hints", "node_cache"})
             for (auto op : {"INSERT", "UPDATE", "DELETE"})
                 sql(std::string("DROP TRIGGER audit_") + table + op);
+        sql("DROP TRIGGER audit_attempt");
         require(sqlite3_close(db) == SQLITE_OK);
     }
+#ifdef __linux__
+    {
+        auto source = fixture.home / "small";
+        auto leaf = source / "node_modules";
+        fs::create_directories(leaf);
+        for (int i = 0; i < 8; ++i)
+            std::ofstream(leaf / std::to_string(i)) << "x";
+        auto scan = req;
+        scan.roots = {source};
+        Application seed;
+        require(seed.session().scan_shared(scan)->entries == 9);
+        Application restart;
+        auto listed = restart.session().scan_shared(scan);
+        require(listed->stats.source_files == 8 && listed->rows.empty() && listed->entries == 9);
+        std::ofstream(source / "package.json") << "{}";
+        Application changed;
+        auto output = changed.session().scan_shared(scan);
+        require(!output->stats.source_files && output->rows.size() == 1 &&
+                output->rows.front().logical == 8 && output->entries == 10);
+    }
+#endif
     // Source-only roots have no preview rows. Reopen with an empty
     // session and validate an indexed leaf against its current listing.
     {
@@ -219,6 +243,23 @@ int main() try {
     require(preview && preview->rows.size() == 3 && !preview->generation && fresh->generation);
     require(fresh->stats.directory_hints == 1 && !fresh->stats.reused_entries);
     require(fresh->stats.manifest_hits == 1 && cached->node_evidence.size() == 3);
+    {
+        sqlite3* db{};
+        require(sqlite3_open((fixture.home / ".devsweep/history.db").c_str(), &db) == SQLITE_OK);
+        sqlite3_stmt* query{};
+        require(sqlite3_prepare_v2(db, "SELECT count(*) FROM node_cache WHERE path=?", -1, &query,
+                                   nullptr) == SQLITE_OK);
+        for (auto name : {"site", "app"}) {
+            auto path = root / name / "node_modules";
+            require(sqlite3_bind_text(query, 1, path.c_str(), -1, SQLITE_STATIC) == SQLITE_OK);
+            require(sqlite3_step(query) == SQLITE_ROW);
+            require(sqlite3_column_int(query, 0) == (std::string_view(name) == "app" ? 1 : 0));
+            require(sqlite3_reset(query) == SQLITE_OK);
+            require(sqlite3_clear_bindings(query) == SQLITE_OK);
+        }
+        sqlite3_finalize(query);
+        require(sqlite3_close(db) == SQLITE_OK);
+    }
 #endif
     require(fresh->stats.scan_ms > 0 && fresh->stats.peak_rss > 0);
     auto reference_req = req;

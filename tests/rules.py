@@ -1048,6 +1048,30 @@ class LuaRules(Fixture):
         self.assertLess(fast["calls"], slow["calls"] // 2)
         self.assertLessEqual(fast["peak_bytes"], 64 * 1024)
 
+    def test_incremental_detector_learns_after_many_distinct_inputs(self):
+        for group in range(40):
+            for i in range(16):
+                parent = self.root / str(group) / f"unique_{group}_{i}"
+                (parent / f"output_{group}").mkdir(parents=True)
+                if i % 2:
+                    (parent / "enabled").touch()
+        self.script.write_text("""
+        return {api_version=2,id="late",name="Late",version="1.0.0",
+          incremental=true,markers={"enabled"},detect=function(d)
+          if d.parent_files.enabled then
+            return {label=d.name,classification="Output",score=50}
+          end end}
+        """)
+        cached = self.invoke("--profile-plugins")
+        self.script.write_text(
+            self.script.read_text().replace("incremental=true", "incremental=false")
+        )
+        fresh = self.invoke("--profile-plugins")
+        self.assertEqual(len(fresh["resources"]), 320)
+        self.assertEqual(cached["resources"], fresh["resources"])
+        # 680 distinct parents and 80 combinations of output name and marker.
+        self.assertLess(cached["plugin_profiles"][0]["calls"], 900)
+
     def test_retained_memory_is_bounded_across_calls(self):
         for i in range(80):
             (self.root / str(i)).mkdir()

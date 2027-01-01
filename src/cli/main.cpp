@@ -221,7 +221,9 @@ int main(int argc, char** argv) {
                       << "\nUsage: devsweep scan|monitor|preview|clean ROOT... [--select PATH_OR_ID] "
                          "[--rules FILE]... [--user-rules] [--plugin-option ID.KEY=VALUE] "
                          "[--profile-plugins] [--caches] "
-                         "[--scan-workers 1|2] [--scan-rate N] [--scan-adaptive] [--scan-background] "
+                         "[--scan-workers 1.."
+                      << devsweep::ScanLimits::max_workers
+                      << "] [--scan-rate N] [--scan-adaptive] [--scan-background] "
                          "[--lua-memory-kib N] "
                          "[--docker] [--temp] "
                          "[--trust-cargo] [--days N] "

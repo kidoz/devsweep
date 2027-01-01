@@ -158,6 +158,10 @@ return {api_version=2,id="demo",name="Demo",version=")"
                     find<nk::Label>(dialog, "Reused "));
             if (stage == -2) {
                 require(!background->is_checked());
+                workers->set_text(std::to_string(ScanLimits::max_workers + 1));
+                require(!apply->is_sensitive());
+                workers->set_text(std::to_string(ScanLimits::max_workers));
+                require(apply->is_sensitive());
                 background->set_checked(true);
                 adaptive->set_checked(true);
                 struct LimitCase {

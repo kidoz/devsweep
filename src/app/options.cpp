@@ -149,7 +149,9 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
             scan_options = true;
             auto value = number();
             if (arg == "--scan-workers") {
-                if (value < 1 || value > 2) throw std::runtime_error("Scan workers must be 1 or 2");
+                if (value < 1 || value > ScanLimits::max_workers)
+                    throw std::runtime_error("Scan workers must be between 1 and " +
+                                             std::to_string(ScanLimits::max_workers));
                 r.limits.workers = value;
             } else if (arg == "--scan-rate") {
                 r.limits.entries_per_second = value;
