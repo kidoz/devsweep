@@ -29,6 +29,8 @@ The desktop keeps a SQLite connection open between indexed scans. On recognized 
 
 For Node projects the optional `node_cache` stores up to 4,096 paths, file identity and timestamp metadata, and two flags for workspaces and local dependencies. It stores no manifest text. During startup DevSweep reopens each package.json without following a final symlink and checks device, inode, size, modification time and change time before reusing those flags. Missing entries, second-only timestamps or mismatches cause a fresh read. Flags expire after 30 days. Setting `--scan-cache-dirs 0` disables this reuse as well.
 
+After a complete built-in walk of a single root, `directory_hints` indexes up to 4,096 directories containing at least 16 direct regular files on macOS or 64 on Linux. It stores the project root, relative directory name, inode and recording time for up to 30 days. The desktop applies a hint only after finding the same directory under the verified root. Linux samples lookup latency over 16 consecutive ordinary files instead of 64 before deciding whether to split work. macOS can start bulk enumeration earlier. A stale hint can affect scheduling only. Hints never supply file sizes or skip traversal. Set `--scan-cache-dirs 0` to disable the index.
+
 Changes can occur while DevSweep is closed. Every startup runs a fresh walk. Cached rows have no cleanup actions, and the scan never uses their sizes to verify current files.
 
 ## Uninstall behavior
