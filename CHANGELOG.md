@@ -1,5 +1,11 @@
 # DevSweep changes
 
+## 0.12.0
+
+- Balance slow Linux metadata reads in small runs. Linux users can opt into up to four workers with `--scan-workers 4`. Two remain the default. Background scans use fewer workers on busy systems.
+- Index smaller Linux source folders on restart, skip unchanged SQLite hint writes and retire obsolete Node manifest entries.
+- Keep learning recurring Lua detector inputs during long CLI scans within the existing cache budget.
+
 ## 0.11.0
 
 - Mark unfinished cleanup receipts as uncertain after the cleanup lock is released. Recovery never repeats an operation.

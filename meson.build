@@ -1,4 +1,4 @@
-project('devsweep', 'cpp', version : '0.11.0', meson_version : '>=1.1',
+project('devsweep', 'cpp', version : '0.12.0', meson_version : '>=1.1',
         default_options : ['cpp_std=c++20', 'warning_level=3',
                            'force_fallback_for=json-c,sqlite3,nodalkit,lua'])
 
