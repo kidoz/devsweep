@@ -6,10 +6,10 @@ See the [documentation](docs/README.md) and [changelog](CHANGELOG.md).
 
 ## Local release packages
 
-The local 0.4.1 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
+The local 0.5.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
 
 - **macOS** — Extract the ZIP and open `DevSweep/DevSweep.app`. Run the CLI from `DevSweep/DevSweep.app/Contents/MacOS/devsweep`. This local build is ad-hoc signed. Developer ID signing and notarization are still required for public distribution. Gatekeeper can block downloaded copies.
-- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.4.1_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
+- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.5.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
 
 Start with a project folder and inspect the results. Only enable Cargo metadata for projects you trust. Docker volumes are protected even when unattached. Read the cleanup rules below before confirming a plan.
 
@@ -98,6 +98,9 @@ devsweep scan ROOT --target-gib 50 --pin ROOT/active
 devsweep scan ROOT --unpin ROOT/active --caches --docker --temp
 devsweep scan ROOT --json --log-json
 devsweep rules validate docs/examples/rules/*.lua --json
+devsweep plugins validate docs/examples/plugins/site.lua
+devsweep scan ROOT --rules docs/examples/plugins/site.lua --plugin-option site.folder=dist
+devsweep plugins list --json
 devsweep scan ROOT --rules docs/examples/rules/nextjs.lua --rules docs/examples/rules/vite.lua
 devsweep scan ROOT --user-rules --json
 devsweep monitor ROOT [ROOT ...] --json
@@ -109,7 +112,7 @@ devsweep clean ROOT --trust-cargo --select /absolute/path/to/target/debug
 
 Replace `ROOT` with a directory containing the projects. Repeat `--select` for several items and use the physical path or full image ID shown in the inventory. Use `--caches` or `--docker` on the preview and clean commands to include those providers. Tool calls time out after 10 seconds by default. Override with `--timeout-ms N`.
 
-Lua rules are opt-in. Repeat `--rules FILE` for individual scripts or use `--user-rules` for reviewed scripts in `~/.devsweep/rules/`. Run `devsweep rules validate` to check that directory without scanning projects. In the desktop, open **Rules**, select files, then use **Validate selected** and **Apply**. See the [rule guide and examples](docs/how-to/inventory-rules.md).
+Lua rules are opt-in. Repeat `--rules FILE` for individual scripts or use `--user-rules` for reviewed scripts in `~/.devsweep/rules/`. Use `devsweep plugins disable FILE.lua` or `devsweep plugins enable FILE.lua` to change collection membership. Run `devsweep rules validate` to check enabled files without scanning projects. In the desktop, open **Rules**, select files, then use **Validate selected** and **Apply**. See the [rule guide and examples](docs/how-to/inventory-rules.md) and [Lua API v2](docs/reference/lua-plugins.md) for plugin metadata, configuration, classification, scores and self-tests.
 
 `preview` cannot authorize a later invocation. `clean` scans again, shows the plan and requires its exact confirmation phrase in an interactive terminal. Plans expire after five minutes. Stop builds and other writers first. Cleanup is irreversible. DevSweep rechecks identity, contents, pins and tool scope under a per-user lock, but another program could start writing after the checks. An interrupted or failed tool may have removed some data. Inspect the receipt and renewed inventory before retrying. Ctrl+C requests cancellation.
 
@@ -167,7 +170,7 @@ meson test -C out/release-build --print-errorlogs
 python3 packaging/package.py out/release-build out/release
 ~~~
 
-Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.4.1_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
+Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.5.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
 
 ### Prepare a new version
 

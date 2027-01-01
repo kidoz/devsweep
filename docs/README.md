@@ -12,6 +12,7 @@ DevSweep ranks developer storage by volume, shows the gap to a free-space target
 ## Customize a scan
 
 - [Write and validate Lua rules](how-to/inventory-rules.md) — select detectors in the CLI or desktop and try the [example rules](examples/rules/).
+- [Lua inventory plugins](reference/lua-plugins.md) — manage named providers, configure scores and run automated plugin tests.
 
 ## Resolve a problem
 

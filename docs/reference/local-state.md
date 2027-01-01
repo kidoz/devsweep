@@ -4,14 +4,19 @@ DevSweep stores per-user state in the private `~/.devsweep` directory. This dire
 
 ## Settings
 
-The `~/.devsweep/settings` file stores pins and volume targets.
+The `~/.devsweep/settings` file stores pins, volume targets, the monitoring interval and any disabled user rule filenames.
 
 | Format | Behavior |
 |---|---|
-| Version 1 | Read by the current release. Reading preserves the original file. The next explicit preference change writes version 2 atomically, retaining pins and targets. |
-| Version 2 | Current format. DevSweep 0.3.0 cannot read it. |
+| Version 1 | Read by the current release. Reading preserves the original file. Preference changes preserve existing pins and targets. |
+| Version 2 | Written when no filenames are disabled. DevSweep 0.3.0 cannot read it. |
+| Version 3 | Written when any user rule filename is disabled. Requires DevSweep 0.5.0 or later. Enabling the last disabled file writes version 2 again. |
 
 The monitoring interval is stored in settings. The default is 300 seconds. `--monitor-seconds N` sets a persistent interval from 5 to 86400 seconds. Restart open monitors to pick up a change.
+
+## Plugins
+
+[Lua rules and plugins](lua-plugins.md) live in `~/.devsweep/rules/`. Disabled filenames apply only to collection loading. Settings never store script contents or parameter overrides. Keep a backup before downgrading, including any disabled filenames for files you have since moved or removed.
 
 ## History
 

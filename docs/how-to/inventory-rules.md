@@ -1,6 +1,8 @@
 # Write and validate Lua inventory rules
 
-DevSweep 0.4.1 can report project output folders that its built-in detectors do not recognize. A rule can label a directory for inspection. Only DevSweep measures it, assigns ownership and decides which native operations are available. Custom findings have no cleanup action or recovery estimate.
+DevSweep 0.5.0 can report project output folders that its built-in detectors do not recognize. A rule can label a directory for inspection. Only DevSweep measures it, assigns ownership and decides which native operations are available. Custom findings have no cleanup action or recovery estimate.
+
+For named providers, typed parameters, classification, scores and automated tests, see [Lua inventory plugins](../reference/lua-plugins.md).
 
 ## Try a detector
 
@@ -57,21 +59,21 @@ devsweep rules validate
 devsweep scan "$project" --user-rules
 ~~~
 
-The directory must be real. DevSweep lists only visible, regular `.lua` files directly inside it, skipping links and subdirectories. Project files never enable themselves. Use up to 16 distinct paths. Explicit files run in argument order, followed by user files in filename order when requested. The first matching detector supplies the label. An empty or oversized user collection produces an error when requested from the CLI.
+The directory must be real. DevSweep lists only visible, regular `.lua` files directly inside it, skipping links and subdirectories. Project files never enable themselves. Use up to 16 distinct paths. Explicit files run in argument order, followed by enabled user files in filename order when requested. The first matching detector supplies the label. An empty or oversized user collection produces an error when requested from the CLI.
 
-In the desktop, open **Rules** to list command-line files and the current collection. Opening the list does not execute scripts. Check the desired files and choose **Validate selected** for per-file diagnostics. **Apply** uses the selection for this window and rescans the current project. Clear all checks and apply to disable scripts. **Cancel** leaves the selection unchanged. Reopen **Rules** to see newly added files.
+In the desktop, open **Rules** to list command-line files and the current collection. Opening the list does not execute scripts. Check the desired files and choose **Validate selected** for per-file diagnostics. The optional **Save user file selection for --user-rules** checkbox persists which directory files are enabled. **Apply** uses the selection for this window and rescans the current project. Clear all checks and apply to disable scripts. **Cancel** leaves the selection unchanged. Reopen **Rules** to see newly added files.
 
 Each scan reads each selected file once, including rescans and the inventory phase of `preview` and `clean`. Monitoring and history do not run rules.
 
 ## Validate a selection
 
-`devsweep rules validate [FILE ...]` checks specific files or defaults to the user directory. Use `--user-rules` to include that directory alongside named files. Validation loads each script and calls its detector on a synthetic directory named `sample`, first with empty marker tables and then with all declared markers present. These probes catch common errors without scanning a project or saving settings. Test actual project layouts separately to cover other branches.
+`devsweep rules validate [FILE ...]` checks specific files or defaults to enabled files in the user directory. Use `--user-rules` to include that directory alongside named files. Validation loads each script and calls its detector on a synthetic directory named `sample`, first with empty marker tables and then with all declared markers present. These probes catch common errors without scanning a project or saving settings. Test actual project layouts separately to cover other branches.
 
 With `--json`, the report has type `rules`, the supported `api_version`, an overall `valid` flag and an ordered `rules` array with `path`, `valid` and `error` for each file. Validation exits with 0 for success, 1 for any failed check or 2 for a usage error, unavailable collection or disabled Lua runtime. `--log-json` emits a separate event on standard error without file paths.
 
 ## Rule API version 1
 
-Use the integer `api_version = 1`. Rules that omit this field use version 1 for compatibility with DevSweep 0.4.0. Other versions and non-integer values are rejected.
+Use the integer `api_version = 1`. Rules that omit this field use version 1 for compatibility with DevSweep 0.4.0. Version 2 uses the plugin contract. All other versions and non-integer values are rejected.
 
 Return a table with a `markers` array and a `detect` function. Declare up to 32 distinct basenames of 1–128 bytes. Use an empty array for name-only rules. The detector receives a fresh table for each candidate directory below a selected root.
 
