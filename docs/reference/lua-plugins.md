@@ -1,6 +1,6 @@
 # Lua inventory plugins
 
-DevSweep 0.9.0 supports Lua inventory API versions 1 and 2. Version 2 adds provider metadata, typed options, structured findings and an optional automated test. Existing [version 1 rules](../how-to/inventory-rules.md) keep their string result and single-argument detector. An omitted `api_version` selects version 1. Use the integer `2` for a plugin.
+DevSweep 0.10.0 supports Lua inventory API versions 1 and 2. Version 2 adds provider metadata, typed options, structured findings and an optional automated test. Existing [version 1 rules](../how-to/inventory-rules.md) keep their string result and single-argument detector. An omitted `api_version` selects version 1. Use the integer `2` for a plugin.
 
 ## Run the example
 
@@ -178,4 +178,4 @@ The JSON report has type `rules`. Its top-level `api_version` is the highest sup
 
 Use trusted scripts only. Lua runs inside the process without standard libraries, package loading or host action functions. Each file has a 64 KiB source limit and its own interpreter per root. The default Lua heap limit is 1 MiB per interpreter. Use `--lua-memory-kib 256` on a scan to lower it to 256 KiB. Validation still uses 1 MiB. Check representative fixtures at the intended scan limit before enabling a plugin.
 
-The scanner indexes marker names once per root across all selected rules. Detectors still receive fresh marker tables on each call, including calls with no matching markers. Initialization, each detection, each report and each self-test have separate budgets of 20,000 instructions. Calls made by a self-test share its budget.
+Lua uses generational garbage collection to reclaim temporary tables between calls. The configured heap limit still applies to every allocation. The scanner indexes marker names once per root across all selected rules. Detectors still receive fresh marker tables on each call, including calls with no matching markers. Initialization, each detection, each report and each self-test have separate budgets of 20,000 instructions. Calls made by a self-test share its budget.

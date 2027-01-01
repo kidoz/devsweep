@@ -1,6 +1,6 @@
 # Write and validate Lua inventory rules
 
-DevSweep 0.9.0 can report project output folders that its built-in detectors do not recognize. A rule can label a directory for inspection. Only DevSweep measures it, assigns ownership and decides which native operations are available. Custom findings have no cleanup action or recovery estimate.
+DevSweep 0.10.0 can report project output folders that its built-in detectors do not recognize. A rule can label a directory for inspection. Only DevSweep measures it, assigns ownership and decides which native operations are available. Custom findings have no cleanup action or recovery estimate.
 
 For named providers, typed parameters, classification, scores and automated tests, see [Lua inventory plugins](../reference/lua-plugins.md).
 
