@@ -4,23 +4,28 @@ DevSweep stores per-user state in the private `~/.devsweep` directory. This dire
 
 ## Settings
 
-The `~/.devsweep/settings` file stores pins, volume targets, the monitoring interval and any disabled user rule filenames.
+The `~/.devsweep/settings` file stores pins, volume targets, the monitoring interval, disabled user rule filenames and saved plugin parameters.
 
 | Format | Behavior |
 |---|---|
 | Version 1 | Read by the current release. Reading preserves the original file. Preference changes preserve existing pins and targets. |
-| Version 2 | Written when no filenames are disabled. DevSweep 0.3.0 cannot read it. |
-| Version 3 | Written when any user rule filename is disabled. Requires DevSweep 0.5.0 or later. Enabling the last disabled file writes version 2 again. |
+| Version 2 | Written when no filenames are disabled and no plugin options are saved. DevSweep 0.3.0 cannot read it. |
+| Version 3 | Written when any user rule filename is disabled and no plugin options are saved. Requires DevSweep 0.5.0 or later. Enabling the last disabled file writes version 2 again. |
+| Version 4 | Written when typed plugin options are saved. Requires DevSweep 0.7.0 or later. Resetting the last saved ID returns to version 2 or 3. |
 
 The monitoring interval is stored in settings. The default is 300 seconds. `--monitor-seconds N` sets a persistent interval from 5 to 86400 seconds. Restart open monitors to pick up a change.
 
 ## Plugins
 
-[Lua rules and plugins](lua-plugins.md) live in `~/.devsweep/rules/`. Managed packages and hidden uninstall backups live in ~/.devsweep/plugins/. The optional local catalog lives in ~/.devsweep/catalog/. Disabled filenames apply only to collection loading. Settings never store script contents or parameter overrides. Keep a backup before downgrading, including any disabled filenames for files you have since moved or removed.
+[Lua rules and plugins](lua-plugins.md) live in `~/.devsweep/rules/`. Managed packages and hidden uninstall backups live in `~/.devsweep/plugins/`. Updates retain one previous version in `~/.devsweep/plugins/.previous/`. The optional local catalog lives in `~/.devsweep/catalog/`. Disabled filenames apply only to collection loading. Settings store explicitly saved options with their types, script path and plugin ID. One-time overrides and source code stay out of settings. Use `devsweep plugins reset ID` for each saved plugin before downgrading. Keep a backup before downgrading, including any disabled filenames for files you have since moved or removed.
 
 ## History
 
 History is stored in the SQLite database `~/.devsweep/history.db`. Upgrading from 0.3.0 keeps the same SQLite format.
+
+The desktop keeps a reference to the latest successful built-in scan for each single project root in `inventory_cache`. Preview reads check the canonical root, device and directory identity and use the existing history rows for paths, kinds and allocated bytes. The preview expires with history after 30 days. It is skipped when more than 4,096 findings or the configured directory limit would be needed, or if the database is unavailable. Set `--scan-cache-dirs 0` to turn off this preview.
+
+Changes can occur while DevSweep is closed. Every startup runs a fresh walk. Cached rows have no cleanup actions, and the scan never uses their sizes to verify current files.
 
 ## Uninstall behavior
 

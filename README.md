@@ -6,10 +6,10 @@ See the [documentation](docs/README.md) and [changelog](CHANGELOG.md).
 
 ## Local release packages
 
-The local 0.6.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
+The local 0.7.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
 
 - **macOS** — Extract the ZIP and open `DevSweep/DevSweep.app`. Run the CLI from `DevSweep/DevSweep.app/Contents/MacOS/devsweep`. This local build is ad-hoc signed. Developer ID signing and notarization are still required for public distribution. Gatekeeper can block downloaded copies.
-- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.6.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
+- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.7.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
 
 Start with a project folder and inspect the results. Only enable Cargo metadata for projects you trust. Docker volumes are protected even when unattached. Read the cleanup rules below before confirming a plan.
 
@@ -49,7 +49,9 @@ The dashboard watches project roots with FSEvents on macOS and inotify on Linux.
 
 With built-in project detection, automatic refresh can reuse unchanged roots and subdirectories, even within a single large output like `node_modules`. DevSweep keeps a bounded set of directory summaries in memory. A changed project marker or lockfile also invalidates dependent siblings. Roots containing hard-linked files skip subdirectory caching to avoid double counting.
 
-Manual scans, Lua rules, external providers, lost events, more than 256 pending paths and changes to root identities require a full walk. Project-only scans with active watches reconcile every six hours. External providers or unavailable watches retain a 30-minute interval. Linux falls back to timed refresh if it cannot watch the tree within 8,192 directories or the OS watch limit.
+On startup with one project root and built-in detection, the dashboard can display the last complete [SQLite inventory](docs/reference/local-state.md#history) while the live scan runs. Rows marked **Cached** show previous allocations. They cannot be selected for cleanup or pinning. Use **Performance** to adjust the worker count, rate, Lua heap, cache size and adaptive mode for this window. Applying changes starts a fresh scan when a folder is open.
+
+Manual scans, Lua rules without [incremental detection](docs/reference/lua-plugins.md#incremental-detection), external providers, lost events, more than 256 pending paths and changes to root identities require a full walk. Project-only scans with active watches reconcile every six hours. External providers or unavailable watches retain a 30-minute interval. Linux falls back to timed refresh if it cannot watch the tree within 8,192 directories or the OS watch limit.
 
 ## Project layout
 
@@ -98,7 +100,7 @@ Formatting covers `src/` and `tests/`. Run Meson setup before `just lint`. It ch
 
 ~~~sh
 devsweep scan ROOT [ROOT ...] [--progress] [--days 30]
-devsweep scan ROOT --scan-workers 1 --scan-rate 20000
+devsweep scan ROOT --scan-workers 1 --scan-rate 20000 --scan-adaptive
 devsweep scan ROOT --target-gib 50 --pin ROOT/active
 devsweep scan ROOT --unpin ROOT/active --caches --docker --temp
 devsweep scan ROOT --json --log-json
@@ -109,7 +111,10 @@ devsweep plugins list --json
 devsweep plugins init demo ./demo.lua
 devsweep plugins catalog docs/examples/packages --json
 devsweep plugins install docs/examples/packages/static.lua
+devsweep plugins configure --plugin-option static.folder=dist
+devsweep plugins installed --json
 devsweep scan ROOT --user-rules --profile-plugins --json
+devsweep plugins reset static
 devsweep plugins uninstall static
 devsweep scan ROOT --rules docs/examples/rules/nextjs.lua --rules docs/examples/rules/vite.lua
 devsweep scan ROOT --user-rules --json
@@ -128,10 +133,13 @@ Use these options with `devsweep scan` or when launching `devsweep-desktop`. The
 |---|---|---|
 | `--scan-workers N` | 2 | Allow 1 or 2 concurrent volume workers, at most one per volume. |
 | `--scan-rate N` | 0 | Pace project and cache walks at up to 1,000,000 entries per second across workers. Zero disables pacing. Small batches can briefly exceed the requested rate. |
+| `--scan-adaptive` | Off | Sample one-minute system load once a second. At 0.75 load per logical CPU, cap traversal at 20,000 entries/s. At 1.0, cap it at 5,000. A lower explicit rate always wins. |
 | `--lua-memory-kib N` | 1024 | Limit each embedded Lua interpreter to 64–1024 KiB during scans. Exhausting the budget marks the scan incomplete. |
-| `--scan-cache-dirs N` | 4096 | Desktop only. Divide up to 65,536 directory summaries across roots. Zero disables subdirectory reuse. |
+| `--scan-cache-dirs N` | 4096 | Desktop only. Divide up to 65,536 directory summaries across roots. Zero disables subdirectory reuse and the startup preview. |
 
 These settings control traversal and Lua allocations. They do not impose process-wide CPU, RAM or disk bandwidth limits or throttle external tools.
+
+Open **Plugins** to browse the offline catalog, install or update packages, roll back one version and check scan diagnostics. Use **Rules** to select reviewed files for this window. **Save options** validates and stores typed overrides. The [example library](docs/examples/packages/) includes Angular, Astro, Elixir Mix, Nuxt, SwiftPM, Zig and static site detectors.
 
 The [plugin SDK and package guide](docs/reference/lua-plugins.md) covers local installation, exact version dependencies, summaries and recommendations. The desktop reloads selected scripts after edits. Use **Profile plugin calls** to measure detection time and peak Lua heap usage.
 
@@ -177,6 +185,7 @@ Meson runs detector fixtures, JSON report and diagnostics checks, native filesys
 
 - The normal Docker tests simulate engine responses. For a live local engine, run `python3 tests/live_docker.py ui/devsweep` separately after Meson finishes. The test creates a labeled image, an empty volume and a container it never starts. It checks protection of the volume and a newly referenced image, then confirms removal of the isolated image and clears its own fixtures. Cleanup tests share the same per-user lock as the application.
 - Under Wayland, run `dbus-run-session -- /usr/bin/python3 tests/atspi.py ui/devsweep-desktop` with AT-SPI, PyGObject and its Atspi bindings installed. This tests the live accessibility tree, focus and a filter action in a private bus session.
+- Run `meson test -C out --benchmark --verbose` to compare a one-file refresh with a full scan across 64 directories of 500 files each. After a warm-up, the benchmark checks seven pairs for matching results, at least 70% lower median scan time before history writes and cancellation within 250 ms. It also reports end-to-end latency, SQLite write time and startup preview latency. A slow history commit can reduce the end-to-end gain. Results depend on tree shape, disk speed and system load.
 - Run `python3 tests/million.py out/devsweep` on a machine with room for one million temporary entries to check mid-scan cancellation, the final entry count and peak RSS below 128 MiB.
 
 CI downloads the pinned wraps in a clean checkout, then configures with `--wrap-mode=nodownload`. It checks full and minimal configurations, runs the CLI with AddressSanitizer and UndefinedBehaviorSanitizer, tests the macOS bundle and both installed Debian packages, and assembles the three packages with a verified `SHA256SUMS` file in the `devsweep-verified` workflow artifact. The workflow does not publish releases.
@@ -193,7 +202,7 @@ meson test -C out/release-build --print-errorlogs
 python3 packaging/package.py out/release-build out/release
 ~~~
 
-Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.6.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
+Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.7.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
 
 ### Prepare a new version
 

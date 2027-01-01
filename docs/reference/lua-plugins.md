@@ -1,6 +1,6 @@
 # Lua inventory plugins
 
-DevSweep 0.6.0 supports Lua inventory API versions 1 and 2. Version 2 adds provider metadata, typed options, structured findings and an optional automated test. Existing [version 1 rules](../how-to/inventory-rules.md) keep their string result and single-argument detector. An omitted `api_version` selects version 1. Use the integer `2` for a plugin.
+DevSweep 0.7.0 supports Lua inventory API versions 1 and 2. Version 2 adds provider metadata, typed options, structured findings and an optional automated test. Existing [version 1 rules](../how-to/inventory-rules.md) keep their string result and single-argument detector. An omitted `api_version` selects version 1. Use the integer `2` for a plugin.
 
 ## Run the example
 
@@ -41,8 +41,61 @@ devsweep plugins uninstall demo
 - `requires` lists distinct exact versions such as `["base@1.2.0"]`. Install prerequisites first. Include them in the selection for validation and scans. A missing, disabled, incompatible or cyclic prerequisite fails the manifest check. Dependencies describe which packages must be present. Each interpreter stays isolated and the order of detectors is unchanged.
 - `catalog [DIR]` reads local manifests without running Lua. The default directory is `~/.devsweep/catalog/`. It lists up to 128 visible regular `.lua` files in the directory itself. A catalog entry is compatible if its manifest, API and prerequisites match the installed collection. Review the source before validating or installing. A compatible manifest alone cannot establish that the code works or is trustworthy.
 - `install FILE` checks the manifest, initializes the script with defaults, probes detection and reporting, then runs the self-test if supplied. It installs the checked bytes as `~/.devsweep/plugins/ID.lua` without replacing any file. Keep both `~/.devsweep` and its `plugins` directory private to your user. `installed` shows managed files. `list` includes loose rules too.
-- `uninstall ID` refuses to remove a prerequisite of another installed package. It moves the managed file to a hidden backup and prints its path. To replace a package, archive it first and install the new file. A saved disabled filename still applies after reinstallation.
+- `uninstall ID` refuses to remove a prerequisite of another installed package. It moves the managed file to a hidden backup and prints its path. A saved disabled filename still applies after reinstallation.
 - These local commands support `--json`. Reports have type `packages`, an `action` and a `packages` array. Each entry has `path`, `installed`, `compatible` and the available manifest fields. The catalog matches installed packages by ID and version. Check the per-entry `error` for invalid manifests. No network service is involved.
+
+## Desktop plugin manager
+
+Open **Plugins**. The searchable list includes installed packages, loose user rules and visible package files from `~/.devsweep/catalog/`. To add an example to the catalog on a fresh setup, run the following commands from the repository root.
+
+~~~sh
+(umask 077 && mkdir -p "$HOME/.devsweep/catalog")
+cp -i docs/examples/packages/astro.lua "$HOME/.devsweep/catalog/"
+~~~
+
+Select a catalog entry to see its path, version, API, prerequisites and compatibility. Review the script before choosing **Install** or **Update**. Both operations execute Lua. Select an installed entry to **Disable**, **Enable**, **Roll back**, **Reset options** or **Uninstall**. Loose rules support changing their enabled state and resetting saved options. Package actions take effect immediately. Uninstall archives the managed file. Closing the dialog refreshes the inventory when a change affects a selected script.
+
+**Enable** controls future `--user-rules` scans. Open **Rules** to select files for this window. Disabling or uninstalling a file in **Plugins** also removes it from the active selection. **Last scan** shows plugin status, runtime errors, advice and any recorded profile measurements. To diagnose a failure, check the file and prerequisite versions, then run **Validate selected** in **Rules**. Compatibility checks in the catalog cover metadata. Only run code from trusted sources.
+
+## Update and roll back
+
+~~~sh
+devsweep plugins installed --json
+devsweep plugins update ./demo-1.1.0.lua
+devsweep plugins rollback demo
+~~~
+
+Supply a local file with the same ID and a higher three-part numeric version. The host checks the new dependency graph in both directions. An installed plugin that pins the current version blocks an incompatible change. The new script must pass probes and any self-test with defaults and with applicable saved options. A changed or removed parameter type requires resetting incompatible options before the update.
+
+The host stages the validated bytes, saves one previous copy in the private `~/.devsweep/plugins/.previous/` directory, then atomically replaces the installed file. Rollback rechecks the earlier package and its dependencies before restoring it. The next update replaces the previous copy. Uninstall retires the rollback copy. Enabled state and compatible saved options survive an update or rollback.
+
+Catalog JSON includes `installed_version` when a matching ID exists. Installed packages with an earlier version available include `rollback_version`. A failed operation returns exit code 2 with a diagnostic. Check `plugins installed` after resolving the error.
+
+## Save typed options
+
+~~~sh
+devsweep plugins configure docs/examples/plugins/site.lua --plugin-option site.priority=85 --plugin-option site.require_assets=false
+devsweep scan "$project" --rules docs/examples/plugins/site.lua --plugin-option site.folder=dist
+devsweep plugins reset site
+~~~
+
+`configure` accepts the same file selection as `validate`. Without explicit files it validates the enabled collection. Use one or more `--plugin-option` assignments. Valid updates merge by key and preserve other saved values for the same file and ID. A failed validation leaves settings unchanged. A one-time scan override takes priority. `reset ID` removes the saved options for that ID, including those for an uninstalled file.
+
+In **Rules**, enter overrides and click **Save options**. It validates the selected files before saving and reports errors in the dialog. **Apply** uses the current selection and window overrides. **Cancel** discards unsaved edits. See **Plugins** for saved values on user files. Settings contain plaintext booleans, integers and strings, so avoid sensitive values. A saved option only applies when both the plugin ID and the selected script path match. Saving options for another file with the same ID replaces that ID's previous settings.
+
+## Example package library
+
+The following packages are included with the documentation. Each checks both the project and the output folder. Try `devsweep plugins validate docs/examples/packages/*.lua` before selecting examples. All findings are inspect-only.
+
+| Package | Project file | Output folder | Required inside |
+|---|---|---|---|
+| [Angular](../examples/packages/angular.lua) | `angular.json` | `.angular` | `cache/` |
+| [Astro](../examples/packages/astro.lua) | `astro.config.mjs` | `dist` | `_astro/` |
+| [Elixir Mix](../examples/packages/mix.lua) | `mix.exs` | `_build` | `dev/` |
+| [Nuxt](../examples/packages/nuxt.lua) | `nuxt.config.ts` | `.nuxt` | `tsconfig.json` |
+| [Static site](../examples/packages/static.lua) | `site.toml` | `public` | `index.html` |
+| [Swift Package Manager](../examples/packages/swiftpm.lua) | `Package.swift` | `.build` | `build.db` |
+| [Zig](../examples/packages/zig.lua) | `build.zig` | `.zig-cache` | `o/` |
 
 ## Desktop reload and profiling
 
@@ -67,7 +120,7 @@ devsweep scan "$project" --user-rules --plugin-option site.folder=dist
 - `list` shows filenames and their enabled state without executing scripts. `enable` and `disable` take one or more exact filenames and persist the change together. They never modify plugin files. JSON reports use type `plugins` and a `plugins` array containing `file` and `enabled`.
 - The collection accepts up to 16 visible regular `.lua` files across the rules and managed package directories. Use unique filenames across both. Hidden files, links and nested folders are skipped. New filenames are enabled for the collection. Disabled filenames stay disabled across restarts and file replacement. See [settings compatibility](local-state.md) before downgrading.
 - Plain scans run no plugins. `--user-rules` opts into the enabled collection. An explicit `--rules FILE` selects a file directly, including a disabled file. Explicit files run first, then enabled directory files in filename order. Select up to 16 distinct paths. The first matching detector wins and native detections take priority.
-- In the desktop, open **Rules**. Check files to run in this window. Enter one `id.key=value` per line in **Plugin options**. Choose **Validate selected** to check the configuration and run the tests. **Apply** rescans an open project. To update the enabled collection as well, check **Save user file selection for --user-rules** before applying. This stores the check states of all listed user files. Parameter overrides last only for this window. **Cancel** discards edits.
+- In the desktop, open **Rules**. Check files to run in this window. Enter one `id.key=value` per line in **Plugin options**. Choose **Validate selected** to check the configuration and run the tests. **Apply** rescans an open project. To update the enabled collection as well, check **Save user file selection for --user-rules** before applying. This stores the check states of all listed user files. Overrides last for this window unless you choose **Save options**.
 - The command line accepts repeated `--plugin-option id.key=value` arguments. Each override must belong to a selected provider and each key may appear once per provider. Enter values as plain text, quoting for your shell when needed. Use non-sensitive values. The plugin can incorporate its options in a label.
 
 ## API version 2
@@ -108,6 +161,12 @@ end
 ~~~
 
 Return a nonempty `summary` and optionally a `recommendation`. Each value accepts 1–128 printable ASCII characters. Other fields fail validation. The CLI and dashboard show these messages as advice. Scan JSON adds `plugin_reports` with `id`, totals and returned text when a provider reports. Use non-sensitive text. A reporting error marks the scan partial and blocks cleanup.
+
+## Incremental detection
+
+API v1 rules and API v2 plugins can add `incremental = true` to the returned table. Use it only when each detection depends entirely on its directory name, marker sets and configured parameters. Detectors that count previous calls or retain state between calls must omit the field or set it to `false`. See the [site example](../examples/plugins/site.lua).
+
+When every active detector opts in, automatic desktop refreshes can reuse unchanged subdirectories. Marker changes invalidate the parent and its dependent children. Script edits, selection changes and parameter changes force fresh detection. The scanner rebuilds report totals from all findings, including reused ones. Profiling counts only calls actually made. Manual scans always evaluate the full tree.
 
 ## Test a plugin
 
