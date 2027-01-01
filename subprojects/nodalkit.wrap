@@ -1,10 +1,9 @@
 [wrap-file]
-# NodalKit v0.9.0
-directory = nodalkit-79647ed0640447538fb7dc8269d968977df2b746
-source_url = https://codeload.github.com/kidoz/nodalkit/tar.gz/79647ed0640447538fb7dc8269d968977df2b746
-source_filename = nodalkit-0.9.0.tar.gz
-source_hash = bfd0d38cdd4ccbb8675b8a5657a4ba4938402d5e862aa3296c3b9233f5ee950a
-diff_files = nodalkit-library.patch
+# NodalKit v0.9.1
+directory = nodalkit-fa6c989c063e66570791b4dde68976f948d91eba
+source_url = https://codeload.github.com/kidoz/nodalkit/tar.gz/fa6c989c063e66570791b4dde68976f948d91eba
+source_filename = nodalkit-0.9.1.tar.gz
+source_hash = 988b9a4a4da6965221b8d209a205fc2894243b99b1622acdc8ada5cc2668bbb8
 
 [provide]
 nodalkit = nk_dep
