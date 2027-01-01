@@ -3,6 +3,7 @@
 #include "store.hpp"
 #include <algorithm>
 #include <stdexcept>
+#include <sys/resource.h>
 #include <utility>
 
 namespace devsweep {
@@ -48,9 +49,19 @@ std::shared_ptr<const Snapshot> Session::scan_shared(ScanRequest req, const std:
         request.settings == req.settings && request.limits == req.limits && request.rules == req.rules &&
         request.plugin_options == req.plugin_options && !current->summaries.empty())
         hint = {current.get(), std::move(dirty)};
+    auto started = Clock::now();
+    std::shared_ptr<const Snapshot> preview;
+    if (!generation && req.limits.cache_dirs && !stop.stop_requested()) {
+        preview = services.history.cached_inventory(req, stop);
+        if (preview) {
+            hint.manifests = &preview->node_evidence;
+            if (sink) sink({0, "Cached inventory", 0, {}, preview});
+        }
+    }
     auto published = std::make_shared<Snapshot>(
         services.inventory.discover(req, ++generation, stop, sink, std::move(hint)));
     auto& result = *published;
+    result.stats.scan_ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
     result.interrupted |= stop.stop_requested();
     if (!result.interrupted) {
 #ifndef HAVE_SQLITE
@@ -62,9 +73,20 @@ std::shared_ptr<const Snapshot> Session::scan_shared(ScanRequest req, const std:
             !result.errors && current->providers == result.providers)
             result.changes = changed_resources(*current, result);
         try {
+            auto write = Clock::now();
             services.history.record_snapshot(result);
+            result.stats.history_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - write).count();
         } catch (const std::exception& e) {
             result.providers["History"] = e.what();
+        }
+        result.node_evidence.clear();
+        struct rusage usage{};
+        if (getrusage(RUSAGE_SELF, &usage) == 0) {
+            result.stats.peak_rss = Bytes(usage.ru_maxrss);
+#ifdef __linux__
+            result.stats.peak_rss *= 1024;
+#endif
         }
         request = std::move(req);
         current = published;

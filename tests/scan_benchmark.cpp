@@ -97,7 +97,9 @@ int main() try {
 #endif
         check(!changed->errors && !reference->errors && changed->entries == reference->entries &&
                   changed->rows.size() == 1 && reference->rows.size() == 1 &&
-                  changed->reused_directories == branches - 1 && !reference->reused_directories,
+                  changed->stats.reused_entries == size_t(branches - 1) * files &&
+                  reference->stats.reused_entries == 0 && changed->reused_directories == branches - 1 &&
+                  !reference->reused_directories,
               "branch coverage");
         const auto& x = changed->rows.front();
         const auto& y = reference->rows.front();

@@ -137,7 +137,10 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
             add_rule_file(r.rules, arg);
         } else if (arg == "--profile-plugins" && o.command != "monitor")
             r.profile_plugins = true;
-        else if (o.command == "scan" && arg == "--scan-adaptive") {
+        else if (o.command == "scan" && arg == "--scan-background") {
+            scan_options = true;
+            r.limits.background = true;
+        } else if (o.command == "scan" && arg == "--scan-adaptive") {
             scan_options = true;
             r.limits.adaptive = true;
         } else if (o.command == "scan" &&

@@ -1,38 +1,87 @@
-"""Opt-in million-file stress check, including cancellation and peak RSS."""
+"""Opt-in stress check for traversal, cancellation and peak RSS."""
 
+import argparse
 import os
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-cli = Path(sys.argv[1]).absolute()
-with tempfile.TemporaryDirectory() as tmp:
-    root = Path(tmp)
-    (root / "package.json").touch()
-    for i in range(1000):
-        folder = root / "node_modules" / str(i)
-        folder.mkdir(parents=True)
-        for j in range(1000):
-            (folder / str(j)).touch()
-    env = dict(os.environ, HOME=tmp)
+
+def populate(root, millions):
+    for group in range(millions):
+        project = root / str(group)
+        project.mkdir()
+        (project / "package.json").write_text("{}", encoding="utf-8")
+        for i in range(1000):
+            folder = project / "node_modules" / str(i)
+            folder.mkdir(parents=True)
+            directory = os.open(folder, os.O_RDONLY)
+            try:
+                for j in range(1000):
+                    os.close(
+                        os.open(
+                            str(j),
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                            dir_fd=directory,
+                        )
+                    )
+            finally:
+                os.close(directory)
+
+
+def verify(cli, root, home, millions, background):
+    env = dict(os.environ, HOME=str(home))
     command = [cli, "scan", root, "--progress"]
-    p = subprocess.Popen(
+    if background:
+        command.append("--scan-background")
+    with subprocess.Popen(
         command, env=env, stderr=subprocess.PIPE, stdout=subprocess.PIPE, text=True
-    )
-    for line in p.stderr:
-        if line.startswith("Scanning"):
-            p.send_signal(2)
-            break
-    output, _ = p.communicate(timeout=5)
-    assert p.returncode == 1 and "Interrupted" in output, output
+    ) as process:
+        for line in process.stderr:
+            if line.startswith("Scanning"):
+                start = time.monotonic()
+                process.send_signal(signal.SIGINT)
+                break
+        else:
+            raise AssertionError("Scan ended before the cancellation check")
+        output, _ = process.communicate(timeout=5)
+        cancel_ms = (time.monotonic() - start) * 1000
+        assert process.returncode == 1 and "Interrupted" in output, output
+    start = time.monotonic()
     result = subprocess.run(
         command, env=env, capture_output=True, check=True, text=True
     )
-    print(result.stdout, result.stderr.splitlines()[-1])
-    assert "1 matches." in result.stdout and "Finished 1001002" in result.stderr
+    elapsed = time.monotonic() - start
+    entries = millions * 1_001_003
+    assert f"{millions} matches." in result.stdout, result.stdout
+    assert result.stderr.splitlines()[-1].strip() == f"Finished {entries}", (
+        result.stderr[-200:]
+    )
     rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     mib = rss / (1024**2 if sys.platform == "darwin" else 1024)
-    print(f"Peak RSS {mib:.1f} MiB")
+    print(
+        f"{entries} entries in {elapsed:.2f} s, {entries / elapsed:.0f} entries/s, "
+        f"peak RSS {mib:.1f} MiB, cancellation {cancel_ms:.1f} ms"
+    )
     assert mib < 128
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cli", type=Path)
+    parser.add_argument("--millions", type=int, choices=range(1, 11), default=1)
+    parser.add_argument("--background", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "projects"
+        root.mkdir()
+        populate(root, args.millions)
+        verify(args.cli.absolute(), root, tmp, args.millions, args.background)
+
+
+if __name__ == "__main__":
+    main()

@@ -8,9 +8,117 @@
 #include <iterator>
 #include <mutex>
 #include <thread>
+#include <tuple>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#else
+#include <linux/ioprio.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace devsweep {
+// Source bytes, order, options and memory limits are checked before reuse.
+// A snapshot never retains the interpreter, its heap or its stop token.
+struct RuleCache {
+    using Input = std::tuple<std::string, uint32_t, uint32_t, uint32_t, uint32_t>;
+    struct Detector {
+        fs::path file;
+        std::vector<std::string> markers;
+        std::optional<PluginIdentity> plugin;
+        std::map<std::string, Parameter> parameters;
+        bool reporting{};
+        std::map<Input, Detection> results;
+    };
+    std::vector<std::shared_ptr<const Detector>> detectors;
+    size_t hits{}, deferred{};
+};
+
 namespace {
+class CachedDetector final : public InventoryRules {
+    RuleCache& cache;
+    size_t slot, limit;
+    std::function<std::unique_ptr<InventoryRules>()> create;
+    std::unique_ptr<InventoryRules> runtime;
+    std::shared_ptr<RuleCache::Detector> changed;
+    bool hit{}, bound{};
+
+  public:
+    CachedDetector(RuleCache& cache, size_t limit, std::shared_ptr<const RuleCache::Detector> previous,
+                   std::function<std::unique_ptr<InventoryRules>()> factory)
+        : cache(cache), slot(cache.detectors.size()), limit(limit), create(std::move(factory)) {
+        markers = previous->markers;
+        plugin = previous->plugin;
+        parameters = previous->parameters;
+        reporting = previous->reporting;
+        incremental = true;
+        cache.detectors.push_back(std::move(previous));
+        ++cache.deferred;
+    }
+    CachedDetector(RuleCache& cache, size_t limit, const fs::path& file,
+                   std::unique_ptr<InventoryRules> initial)
+        : cache(cache), slot(cache.detectors.size()), limit(limit), runtime(std::move(initial)),
+          changed(std::make_shared<RuleCache::Detector>()) {
+        auto names = runtime->marker_names();
+        changed->file = file;
+        changed->markers = markers = {names.begin(), names.end()};
+        changed->plugin = plugin = runtime->plugin;
+        changed->parameters = parameters = runtime->parameters;
+        changed->reporting = reporting = runtime->reporting;
+        incremental = true;
+        cache.detectors.push_back(changed);
+    }
+    Bytes peak_bytes() const override { return runtime ? runtime->peak_bytes() : 0; }
+    bool cache_hit() const override { return hit; }
+    Detection detect(std::string_view name, RuleMarkers here, RuleMarkers parent) override {
+        RuleCache::Input key{std::string(name), here.files, here.directories, parent.files,
+                             parent.directories};
+        const auto& saved = cache.detectors[slot];
+        hit = false;
+        // Full walks execute every detector call, including repeated inputs.
+        if (create) {
+            auto it = saved->results.find(key);
+            if (it != saved->results.end()) {
+                hit = true;
+                ++cache.hits;
+                return it->second;
+            }
+        }
+        if (!runtime) {
+            --cache.deferred;
+            runtime = create();
+        }
+        if (!bound) {
+            runtime->parameters = parameters;
+            bound = true;
+        }
+        auto result = runtime->detect(name, here, parent);
+        if (saved->results.size() < limit) {
+            if (!changed) {
+                changed = std::make_shared<RuleCache::Detector>(*saved);
+                cache.detectors[slot] = changed;
+            }
+            changed->results.try_emplace(std::move(key), result);
+        }
+        return result;
+    }
+};
+
+// Only called on disposable threads. Lowering nice may be irreversible
+// for an unprivileged process, so never change the caller's priority.
+bool lower_priority() {
+#ifdef __APPLE__
+    return pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) == 0;
+#else
+#ifdef SYS_ioprio_set
+    // Some schedulers and containers ignore or reject idle I/O priority.
+    syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0));
+#endif
+    return getpriority(PRIO_PROCESS, 0) >= 10 || setpriority(PRIO_PROCESS, 0, 10) == 0;
+#endif
+}
+
 // Both volume workers reserve entries on one clock. Permit up to 10 ms of
 // batching so high rates do not turn every entry into a timer wakeup.
 class ScanPacer {
@@ -127,7 +235,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
             auto old = prior->summaries.find(item.first);
             return old != prior->summaries.end() && old->second.identity == item.second.identity;
         });
-    // Lua roots still initialize their runtimes to recompute reports and provider status.
+    // Lua roots must still recompute reports and provider status.
     if (incremental && sources.empty()) {
         for (auto& [root, summary] : s.summaries) {
             if (std::any_of(hint.dirty.begin(), hint.dirty.end(),
@@ -136,6 +244,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
             reused.insert(root);
             summary = prior->summaries.at(root);
             s.entries += summary.entries;
+            s.stats.reused_entries += summary.entries;
             s.links_skipped += summary.links;
             s.mounts_skipped += summary.mounts;
             auto manifests =
@@ -160,7 +269,9 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
     std::mutex guard;
     size_t visited = 0;
     auto last = std::chrono::steady_clock::now();
+    std::atomic_bool background{req.limits.background};
     auto worker = [&] {
+        if (req.limits.background && !lower_priority()) background = false;
         while (!stop.stop_requested()) {
             auto i = next++;
             if (i >= work.size()) return;
@@ -186,13 +297,36 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                 if (stop.stop_requested()) return;
                 try {
                     previous = 0;
+                    const size_t budget =
+                        sources.empty()
+                            ? 0
+                            : std::min<size_t>(cache_limit, 4096 / s.roots.size()) / sources.size();
+                    auto decisions = reusable && budget ? std::make_shared<RuleCache>() : nullptr;
+                    auto previous_rules = incremental ? prior->summaries.at(root).decisions : nullptr;
                     RuleSet rules(req.plugin_options, req.profile_plugins);
                     bool independent = true;
                     for (const auto& source : sources) {
                         if (stop.stop_requested()) return;
                         try {
-                            auto detector = source.create(create_rules, stop, req.limits.lua_kib);
-                            apply_saved(*detector, source.file, req.settings.saved_plugins);
+                            auto create = [&source, &req, &stop, this] {
+                                auto runtime = source.create(create_rules, stop, req.limits.lua_kib);
+                                apply_saved(*runtime, source.file, req.settings.saved_plugins);
+                                return runtime;
+                            };
+                            std::unique_ptr<InventoryRules> detector;
+                            auto index = decisions ? decisions->detectors.size() : 0;
+                            if (decisions && previous_rules &&
+                                previous_rules->detectors.size() == sources.size() &&
+                                previous_rules->detectors[index]->file == source.file &&
+                                source.error.empty()) {
+                                detector = std::make_unique<CachedDetector>(
+                                    *decisions, budget, previous_rules->detectors[index], create);
+                            } else {
+                                detector = create();
+                                if (decisions && detector->incremental)
+                                    detector = std::make_unique<CachedDetector>(
+                                        *decisions, budget, source.file, std::move(detector));
+                            }
                             independent &= detector->incremental;
                             rules.add(source.file, std::move(detector));
                         } catch (const std::runtime_error& e) {
@@ -203,6 +337,14 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                         rules.issues.push_back(error);
                     BranchRefresh branches;
                     auto project = control;
+                    ManifestCache manifests;
+#ifdef HAVE_SQLITE
+                    if (reusable && cache_limit && s.roots.size() == 1 && sources.empty()) {
+                        manifests.limit = std::min<size_t>(cache_limit, 4096);
+                        manifests.previous = hint.manifests;
+                        project.manifests = &manifests;
+                    }
+#endif
                     if (reusable && cache_limit && independent && rules.issues.empty()) {
                         branches.limit = cache_limit;
                         project.branches = &branches;
@@ -246,7 +388,15 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                         auto& summary = s.summaries.at(root);
                         if (!branches.next.empty())
                             summary.index = std::make_shared<DirectoryIndex>(std::move(branches.next));
+                        if (decisions && independent && rules.issues.empty()) {
+                            s.stats.rule_hits += decisions->hits;
+                            s.stats.lazy_rules += decisions->deferred;
+                            summary.decisions = std::move(decisions);
+                        }
                         s.reused_directories += branches.hits;
+                        s.stats.reused_entries += branches.reused_entries;
+                        s.stats.manifest_hits += manifests.hits;
+                        s.node_evidence.merge(manifests.updates);
                         reused_branches.merge(branches.reused);
                         summary.entries = part.entries;
                         summary.links = part.links_skipped;
@@ -286,11 +436,17 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
             }
         }
     };
-    if (work.size() > 1 && req.limits.workers > 1) {
+    if (req.limits.background) {
+        std::jthread first(worker);
+        if (work.size() > 1 && req.limits.workers > 1) {
+            std::jthread second(worker);
+        }
+    } else if (work.size() > 1 && req.limits.workers > 1) {
         std::jthread first(worker);
         worker();
     } else
         worker();
+    s.stats.background = background.load();
     if (!req.rules.empty()) s.providers["Lua"] = rules_failed ? "Incomplete inventory" : "Available";
     providers.enrich(s, req, stop);
     for (auto& f : s.rows) {

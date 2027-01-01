@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cctype>
 #include <charconv>
+#include <iomanip>
 #include <nk/model/abstract_list_model.h>
 #include <nk/model/selection_model.h>
 #include <nk/platform/application.h>
@@ -48,6 +49,7 @@ std::string folded(std::string text) {
 }
 struct PerformanceForm {
     std::array<std::shared_ptr<nk::TextField>, 4> inputs;
+    std::shared_ptr<nk::CheckBox> background = nk::CheckBox::create("Use background priority");
     std::shared_ptr<nk::CheckBox> adaptive = nk::CheckBox::create("Slow down under high system load");
     std::vector<nk::ScopedConnection> connections;
 
@@ -61,6 +63,7 @@ struct PerformanceForm {
             if (error != std::errc{} || last != text.data() + text.size()) return {};
         }
         result.adaptive = adaptive->is_checked();
+        result.background = background->is_checked();
         if (result.workers < 1 || result.workers > 2 || result.entries_per_second > 1000000 ||
             result.lua_kib < 64 || result.lua_kib > 1024 || result.cache_dirs > 65536)
             return {};
@@ -418,12 +421,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         if (rule_feed) rule_feed->changed();
         schedule.scanned(services.now(), dirty.empty());
         chosen.clear();
-        launch([this, startup = !data->finished, req = opts.request,
-                dirty = std::move(dirty)](const std::stop_token& token, const EventSink& sink) {
-            if (startup) {
-                if (auto cached = services.history.cached_inventory(req, token))
-                    sink({0, "Cached inventory", 0, {}, std::move(cached)});
-            }
+        launch([this, req = opts.request, dirty = std::move(dirty)](const std::stop_token& token,
+                                                                    const EventSink& sink) {
             auto result = services.session.scan_shared(req, token, sink, dirty);
             return [s = std::move(result)](Controller& c) mutable { c.show(std::move(s)); };
         });
@@ -434,6 +433,27 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         dialog->set_minimum_panel_width(520);
         auto content = box();
         const auto& limits = opts.request.limits;
+        if (data->generation && !data->interrupted) {
+            const auto& stats = data->stats;
+            auto visited = data->entries - stats.reused_entries;
+            auto speed = stats.scan_ms > 0 ? size_t(double(visited) * 1000 / stats.scan_ms) : 0;
+            auto decimal = [](double value) {
+                std::ostringstream text;
+                text << std::fixed << std::setprecision(1) << value;
+                return text.str();
+            };
+            content->append(nk::Label::create("Last scan  " + decimal(stats.scan_ms) + " ms  •  " +
+                                              std::to_string(speed) + " entries/s  •  " +
+                                              (stats.background ? "Background" : "Standard priority")));
+            content->append(nk::Label::create(
+                "Process peak  " + decimal(double(stats.peak_rss) / 1048576) + " MiB  •  History  " +
+                (data->providers.contains("History") ? "unavailable"
+                                                     : decimal(stats.history_ms) + " ms")));
+            content->append(nk::Label::create("Reused " + std::to_string(stats.reused_entries) + " of " +
+                                              std::to_string(data->entries) + " entries  •  " +
+                                              std::to_string(stats.manifest_hits) + " manifests  •  " +
+                                              std::to_string(stats.rule_hits) + " Lua results"));
+        }
         const std::array values{limits.workers, limits.entries_per_second, limits.lua_kib,
                                 limits.cache_dirs};
         const std::array labels{"Volume workers (1–2)", "Entries per second (0–1000000, 0 unlimited)",
@@ -457,6 +477,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         }
         performance.adaptive->set_checked(limits.adaptive);
         content->append(performance.adaptive);
+        performance.background->set_checked(limits.background);
+        content->append(performance.background);
         content->append(nk::Label::create("Changes apply to this window and restart the scan."));
         dialog->set_content(content);
         dialog->add_button("Cancel", nk::DialogResponse::Cancel);

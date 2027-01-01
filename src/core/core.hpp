@@ -153,7 +153,7 @@ struct ScanLimits {
     unsigned entries_per_second{};
     unsigned lua_kib{1024};
     unsigned cache_dirs{};
-    bool adaptive{};
+    bool adaptive{}, background{};
     unsigned rate_for(double load_per_cpu) const {
         if (!adaptive || load_per_cpu < 0.75) return entries_per_second;
         const unsigned cap = load_per_cpu >= 1.0 ? 5000 : 20000;
@@ -183,12 +183,27 @@ struct DirectorySummary {
 // Each root already owns the absolute prefix. Store only relative native bytes.
 using DirectoryIndex = std::map<std::string, DirectorySummary, std::less<>>;
 // Per-root counts let a desktop refresh reuse findings without a per-file index.
+struct RuleCache;
 struct RootSummary {
     DirectoryId identity;
     std::shared_ptr<const DirectoryIndex> index;
+    std::shared_ptr<const RuleCache> decisions;
     size_t entries{}, links{}, mounts{}, manifest_start{}, manifest_count{};
 };
+struct NodeEvidence {
+    std::string stamp;
+    unsigned flags{};
+};
+using NodeIndex = std::map<fs::path, NodeEvidence>;
+struct ScanStats {
+    size_t reused_entries{}, manifest_hits{}, rule_hits{}, lazy_rules{};
+    double scan_ms{}, history_ms{};
+    Bytes peak_rss{};
+    bool background{};
+};
 struct Snapshot : Inventory {
+    ScanStats stats;
+    NodeIndex node_evidence;
     std::map<fs::path, RootSummary> summaries;
     size_t reused_roots{}, reused_directories{};
     std::vector<std::string> indexed_rules;

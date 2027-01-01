@@ -153,7 +153,7 @@ RuleMatch RuleSet::detect(std::string_view name, const MarkerSets& here, const M
         };
         try {
             auto match = entry.runtime->detect(name, here[i], parent[i]);
-            record();
+            if (!entry.runtime->cache_hit()) record();
             if (!match.label.empty())
                 return {std::move(match.label), entry.file, std::move(match.plugin)};
         } catch (const std::runtime_error& e) {

@@ -3,6 +3,9 @@
 #include <iostream>
 #include <source_location>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 using namespace devsweep;
 
 namespace {
@@ -60,11 +63,50 @@ int main() try {
     require(!cached);
 #endif
     fs::remove(root / "site/package.json");
+    std::ofstream(root / "app/node_modules/lib/data") << "changed while closed";
+    std::ofstream(root / "app-ext/package.json") << R"({"workspaces":[]})";
     auto fresh = session.scan_shared(req);
     require(!fresh->errors && fresh->rows.size() == 2 && !fresh->reused_directories);
+#ifdef TEST_SQLITE
+    require(fresh->stats.manifest_hits == 1 && cached->node_evidence.size() == 3);
+#endif
+    require(fresh->stats.scan_ms > 0 && fresh->stats.peak_rss > 0);
+    auto reference_req = req;
+    reference_req.limits.cache_dirs = 0;
+    reference_req.limits.background = true;
+    Application normal;
+#ifdef __linux__
+    int priority = getpriority(PRIO_PROCESS, 0);
+#endif
+    auto reference_scan = normal.session().scan_shared(reference_req);
+#ifdef __linux__
+    require(getpriority(PRIO_PROCESS, 0) == priority);
+#endif
+    require(reference_scan->stats.background);
+    require(!reference_scan->errors && !reference_scan->stats.manifest_hits &&
+            reference_scan->entries == fresh->entries &&
+            reference_scan->rows.size() == fresh->rows.size());
+    for (size_t i = 0; i < fresh->rows.size(); ++i) {
+        const auto& x = fresh->rows[i];
+        const auto& y = reference_scan->rows[i];
+        require(x.id == y.id && x.logical == y.logical && x.allocated == y.allocated &&
+                x.evidence == y.evidence && x.fingerprint == y.fingerprint);
+    }
     const auto& index = *fresh->summaries.at(root).index;
     require(index.contains("app/node_modules/lib"));
+#ifdef TEST_SQLITE
+    // A warm connection must still enforce the state directory's permissions.
+    auto state = fixture.home / ".devsweep";
+    fs::permissions(state, fs::perms::group_read, fs::perm_options::add);
+    auto blocked = session.scan_shared(req);
+    require(blocked->providers.contains("History"));
+    fs::permissions(state, fs::perms::owner_all);
+#endif
     auto other = session.scan_shared(req, {}, {}, {root / "site/file"});
+#ifdef TEST_SQLITE
+    require(!other->providers.contains("History"));
+#endif
+    require(other->stats.reused_entries > 0 && other->stats.reused_entries < other->entries);
     require(other->summaries.at(root).index->contains("app/node_modules/lib"));
 #ifdef TEST_LUA
     auto rule = fixture.home / "site.lua";
@@ -109,8 +151,11 @@ int main() try {
                 (reuse ? x.calls < y.calls : x.calls == y.calls));
     };
     compare(file, true);
+    require(session.snapshot().stats.rule_hits > 0 && session.snapshot().stats.lazy_rules == 1);
+    require(session.snapshot().plugins.at("site").calls == 0);
     fs::remove(root / "app/marker");
     compare(root / "app/marker", true);
+    require(session.snapshot().plugins.at("site").calls > 0);
     req.plugin_options["site"]["score"] = "99";
     compare(file, false);
     std::ofstream(rule, std::ios::app) << "\n-- source revision";

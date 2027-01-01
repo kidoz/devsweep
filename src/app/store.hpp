@@ -1,9 +1,14 @@
 #pragma once
 #include "state.hpp"
+#include <mutex>
 
 namespace devsweep {
 fs::path state_dir();
 class LocalStore final : public SettingsStore, public HistoryStore, public CleanupJournal {
+    struct SnapshotWriter;
+    std::mutex write_guard;
+    std::shared_ptr<SnapshotWriter> writer;
+
   public:
     Settings load_settings() override;
     void save_settings(SettingsChange) override;

@@ -22,17 +22,22 @@ struct CloseDirectory {
 };
 using Directory = std::unique_ptr<DIR, CloseDirectory>;
 
-Directory open_directory(int parent, const char* name) {
-    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open directory");
-    Directory result(fdopendir(fd));
-    if (!result) {
-        const int error = errno;
-        close(fd);
-        throw std::system_error(error, std::generic_category(), "read directory");
+// Keep the verified descriptor, but defer allocating a directory stream
+// until we know this branch actually needs enumeration.
+struct DirectoryHandle {
+    int fd;
+    DirectoryHandle(int parent, const char* name)
+        : fd(openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) {}
+    ~DirectoryHandle() {
+        if (fd >= 0) close(fd);
     }
-    return result;
-}
+    DirectoryHandle(const DirectoryHandle&) = delete;
+    Directory stream() {
+        Directory result(fdopendir(fd));
+        if (result) fd = -1;
+        return result;
+    }
+};
 
 bool gradle_manifest(std::string_view name) {
     return name == "build.gradle" || name == "build.gradle.kts" || name == "settings.gradle" ||
@@ -109,18 +114,71 @@ struct Markers {
     }
 };
 
-std::string prefix(const fs::path& file) {
-    // Limit detector reads and never follow a marker replaced with a link.
-    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return {};
-    struct stat st{};
-    std::string data(65536, '\0');
-    ssize_t n = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? read(fd, data.data(), data.size()) : 0;
-    close(fd);
-    data.resize(n > 0 ? n : 0);
-    return data;
+std::string stamp(const struct stat& st) {
+#ifdef __APPLE__
+    auto time = st.st_mtimespec, change = st.st_ctimespec;
+#else
+    auto time = st.st_mtim, change = st.st_ctim;
+#endif
+    // Do not trust a filesystem with only second-resolution timestamps.
+    if (!time.tv_nsec && !change.tv_nsec) return {};
+    return std::to_string(st.st_dev) + "/" + std::to_string(st.st_ino) + "/" +
+           std::to_string(st.st_size) + "/" + std::to_string(time.tv_sec) + "/" +
+           std::to_string(time.tv_nsec) + "/" + std::to_string(change.tv_sec) + "/" +
+           std::to_string(change.tv_nsec);
 }
-void describe(Finding& row, const Markers& self, const Markers& parent, const fs::path& cargo) {
+
+struct MarkerFile {
+    int fd;
+    struct stat status{};
+    explicit MarkerFile(const fs::path& file)
+        : fd(open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) {
+        if (fd >= 0 && (fstat(fd, &status) || !S_ISREG(status.st_mode))) {
+            close(fd);
+            fd = -1;
+        }
+    }
+    MarkerFile(const MarkerFile&) = delete;
+    ~MarkerFile() {
+        if (fd >= 0) close(fd);
+    }
+    std::string prefix() const {
+        if (fd < 0) return {};
+        auto size = status.st_size > 0 ? std::min<size_t>(65536, size_t(status.st_size)) : 65536;
+        std::string data(size, '\0');
+        auto n = read(fd, data.data(), data.size());
+        data.resize(n > 0 ? n : 0);
+        return data;
+    }
+};
+
+// Only these two descriptive flags survive a restart. Always reopen the
+// manifest without following links and measure node_modules from scratch.
+unsigned node_flags(const fs::path& modules, ManifestCache* cache) {
+    MarkerFile file(modules.parent_path() / "package.json");
+    if (file.fd < 0) return 0;
+    auto key = cache ? stamp(file.status) : std::string{};
+    if (!key.empty() && cache->previous) {
+        auto old = cache->previous->find(modules);
+        if (old != cache->previous->end() && old->second.stamp == key) {
+            ++cache->hits;
+            return old->second.flags;
+        }
+    }
+    auto manifest = file.prefix();
+    unsigned flags = manifest.find("workspaces") != std::string::npos ? 1U : 0U;
+    if (manifest.find("file:") != std::string::npos || manifest.find("link:") != std::string::npos ||
+        manifest.find("workspace:") != std::string::npos)
+        flags |= 2U;
+    struct stat after{};
+    if (!key.empty() && cache->updates.size() < cache->limit &&
+        manifest.size() == std::min<size_t>(65536, size_t(file.status.st_size)) &&
+        !fstat(file.fd, &after) && stamp(after) == key)
+        cache->updates[modules] = {std::move(key), flags};
+    return flags;
+}
+void describe(Finding& row, const Markers& self, const Markers& parent, const fs::path& cargo,
+              ManifestCache* cache) {
     auto owner = row.path.parent_path();
     row.consequence = "Inspect mixed content. Native clean may run project code.";
     if (row.kind == "Cargo") {
@@ -141,13 +199,11 @@ void describe(Finding& row, const Markers& self, const Markers& parent, const fs
         row.evidence = "composer.json with vendor/autoload.php and vendor/composer";
         row.consequence = "Local vendor changes may be irreplaceable.";
     } else if (row.kind == "Node") {
-        auto manifest = prefix(owner / "package.json");
+        auto flags = node_flags(row.path, cache);
         row.evidence =
             "package.json • " + (parent.manager.empty() ? "unknown restore path" : parent.manager);
-        if (manifest.find("workspaces") != std::string::npos) row.evidence += " • workspace";
-        if (manifest.find("file:") != std::string::npos || manifest.find("link:") != std::string::npos ||
-            manifest.find("workspace:") != std::string::npos)
-            row.evidence += " • local dependencies";
+        if (flags & 1U) row.evidence += " • workspace";
+        if (flags & 2U) row.evidence += " • local dependencies";
         row.consequence = "Edited or linked dependencies may be irreplaceable.";
     } else if (row.kind == ".NET") {
         row.evidence =
@@ -158,12 +214,12 @@ void describe(Finding& row, const Markers& self, const Markers& parent, const fs
             row.kind == "Meson" ? "meson-info and meson-private" : "CMake cache and generated files";
         std::string source;
         if (row.kind == "CMake") {
-            std::istringstream lines(prefix(row.path / "CMakeCache.txt"));
+            std::istringstream lines(MarkerFile(row.path / "CMakeCache.txt").prefix());
             std::string key = "CMAKE_HOME_DIRECTORY:INTERNAL=";
             for (std::string line; std::getline(lines, line);)
                 if (line.starts_with(key)) source = line.substr(key.size());
         } else {
-            auto text = prefix(row.path / "meson-info/meson-info.json");
+            auto text = MarkerFile(row.path / "meson-info/meson-info.json").prefix();
             auto key = text.find("\"source\"");
             if (key != std::string::npos) {
                 auto start = text.find('"', key + 8);
@@ -263,7 +319,7 @@ struct Walker {
             local.path = path;
             local.id = DirectoryId{root.root, path.lexically_relative(root.root), root.volume,
                                    here.status.st_ino, root.root_inode};
-            if (!local.custom && !force) describe(local, markers, parent, cargo);
+            if (!local.custom && !force) describe(local, markers, parent, cargo, control.manifests);
         }
     }
     // A worker on macOS has a small stack. Keep marker sets and findings off
@@ -310,6 +366,7 @@ struct Walker {
             cache.reused.insert(path);
         }
         ++cache.hits;
+        cache.reused_entries += saved.entries;
         // Keep descendants available for a later edit inside this branch.
         if (cache.next.size() < cache.limit) {
             cache.next.insert(*found);
@@ -360,12 +417,11 @@ struct Walker {
         summary.mounts = result.mounts_skipped - summary.mounts;
     }
 
-    bool start(DirectoryState& frame, const Markers& parent, const fs::path& cargo) {
+    void start(DirectoryState& frame, const Markers& parent, const fs::path& cargo) {
         const auto& path = frame.path;
         const auto& here = frame.here;
         auto* active = frame.active;
         if (control.branches && !frame.candidate && path != root.root) {
-            if (reuse(*control.branches, path, here.status.st_ino, active)) return false;
             frame.summary = begin_summary(path, here, active);
         }
         frame.first_row = result.rows.size();
@@ -377,7 +433,6 @@ struct Walker {
         else if (!cargo.empty() && path.parent_path().filename() == "target" &&
                  path.filename().string().find('-') != std::string::npos)
             frame.next = cargo;
-        return true;
     }
     void read_batch(DirectoryState& frame, const Markers& parent, const fs::path& cargo) {
         auto& markers = frame.markers;
@@ -500,16 +555,9 @@ struct Walker {
                 continue;
             }
             const auto& child = frame.children[frame.index++];
-            Directory sub;
-            try {
-                sub = open_directory(dirfd(frame.dir.get()), child.c_str());
-            } catch (const std::system_error&) {
-                error(frame.path / child);
-                continue;
-            }
+            DirectoryHandle sub(dirfd(frame.dir.get()), child.c_str());
             OpenDirectoryInfo info;
-            int fd = dirfd(sub.get());
-            if (fd < 0 || !info.read(fd)) {
+            if (sub.fd < 0 || !info.read(sub.fd)) {
                 error(frame.path / child);
                 continue;
             }
@@ -524,16 +572,23 @@ struct Walker {
                 continue;
             }
             auto& next = stack.emplace_back();
-            next.dir = std::move(sub);
             next.here = info;
             next.path = frame.path / child;
             next.outer = next.active = frame.active;
             next.candidate = frame.active ? nullptr : frame.candidate;
             next.included = frame.included && in_scope(child, frame.path == root.root);
-            if (!start(next, frame.markers, frame.next)) {
-                ancestors.erase(info.status.st_ino);
-                stack.pop_back();
+            if (!control.branches || next.candidate ||
+                !reuse(*control.branches, next.path, info.status.st_ino, next.active)) {
+                next.dir = sub.stream();
+                if (next.dir) {
+                    start(next, frame.markers, frame.next);
+                    continue;
+                }
+                error(next.path);
             }
+
+            ancestors.erase(info.status.st_ino);
+            stack.pop_back();
         }
     }
 };
@@ -541,7 +596,10 @@ Inventory collect(const fs::path& root, const std::stop_token& stop, WalkControl
                   const std::set<fs::path>& excluded, bool force, bool go_build = false,
                   RuleSet* rules = nullptr) {
     auto resolved = fs::canonical(root);
-    auto dir = open_directory(AT_FDCWD, resolved.c_str());
+    DirectoryHandle handle(AT_FDCWD, resolved.c_str());
+    if (handle.fd < 0) throw std::system_error(errno, std::generic_category(), "open directory");
+    auto dir = handle.stream();
+    if (!dir) throw std::system_error(errno, std::generic_category(), "read directory");
     auto id = identify(resolved, resolved);
     OpenDirectoryInfo opened;
     auto fd = dirfd(dir.get());
@@ -569,6 +627,7 @@ Inventory collect(const fs::path& root, const std::stop_token& stop, WalkControl
         cache->next.clear();
         if (cache->hits && !stop.stop_requested()) {
             cache->hits = 0;
+            cache->reused_entries = 0;
             cache->reused.clear();
             walker.control.branches = nullptr;
             walker.control.report = {};

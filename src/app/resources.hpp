@@ -16,6 +16,7 @@ class VolumeSampler {
 struct RefreshHint {
     const Snapshot* previous{};
     std::set<fs::path> dirty;
+    const NodeIndex* manifests{};
 };
 class InventoryService {
   public:

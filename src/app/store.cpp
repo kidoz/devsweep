@@ -12,6 +12,12 @@
 #include <unistd.h>
 #ifdef HAVE_SQLITE
 #include <sqlite3.h>
+#ifdef __APPLE__
+#include <sys/mount.h>
+#else
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#endif
 #endif
 
 namespace devsweep {
@@ -212,24 +218,50 @@ class Statement {
             throw std::runtime_error("History write failed");
     }
 };
+// Shared-memory WAL files require local storage. Leave other mounts
+// on their existing journal mode.
+bool local_storage(const fs::path& dir) {
+    struct statfs info{};
+    if (statfs(dir.c_str(), &info)) return false;
+#ifdef __APPLE__
+    return (info.f_flags & MNT_LOCAL) != 0;
+#else
+    return info.f_type == EXT4_SUPER_MAGIC || info.f_type == XFS_SUPER_MAGIC ||
+           info.f_type == BTRFS_SUPER_MAGIC || info.f_type == TMPFS_MAGIC ||
+           info.f_type == OVERLAYFS_SUPER_MAGIC;
+#endif
+}
 struct Database {
     sqlite3* db = nullptr;
     void run(const char* sql, std::initializer_list<std::string> values = {}) {
         Statement(db, sql).run(values);
     }
-    Database() {
+    fs::path path;
+    std::chrono::steady_clock::time_point last_prune{};
+    static fs::path checked_path() {
         private_dir();
         if (fs::space(state_dir()).available < 128ULL * 1024 * 1024)
             throw std::runtime_error("Low space, history suspended");
+        return state_dir() / "history.db";
+    }
+    bool current() const {
+        int moved = 1;
+        return path == checked_path() &&
+               sqlite3_file_control(db, "main", SQLITE_FCNTL_HAS_MOVED, &moved) == SQLITE_OK && !moved;
+    }
+    explicit Database(bool warm = false) : path(checked_path()) {
         try {
-            if (sqlite3_open_v2((state_dir() / "history.db").c_str(), &db,
+            if (sqlite3_open_v2(path.c_str(), &db,
                                 static_cast<int>(unsigned(SQLITE_OPEN_READWRITE) |
                                                  unsigned(SQLITE_OPEN_CREATE) |
                                                  unsigned(SQLITE_OPEN_NOFOLLOW)),
                                 nullptr) != SQLITE_OK)
                 throw std::runtime_error("Cannot open history");
             sqlite3_busy_timeout(db, 1000);
+            if (warm && local_storage(path.parent_path())) run("PRAGMA journal_mode=WAL");
+            run("PRAGMA synchronous=FULL");
             run("PRAGMA max_page_count=8192");
+            run("BEGIN IMMEDIATE");
             run("CREATE TABLE IF NOT EXISTS scans(id INTEGER PRIMARY KEY, ts INTEGER, errors INTEGER)");
             run("CREATE TABLE IF NOT EXISTS roots(scan INTEGER,path TEXT)");
             run("CREATE TABLE IF NOT EXISTS findings(scan INTEGER,path TEXT,kind TEXT,allocated "
@@ -239,21 +271,32 @@ struct Database {
                 "TEXT,before INTEGER,after INTEGER)");
             run("CREATE TABLE IF NOT EXISTS inventory_cache(root TEXT PRIMARY KEY, device TEXT, "
                 "inode TEXT, scan INTEGER)");
-            run("BEGIN IMMEDIATE");
-            run("DELETE FROM inventory_cache WHERE scan IN (SELECT id FROM scans WHERE "
-                "ts<strftime('%s','now','-30 days'))");
-            run("DELETE FROM findings WHERE scan IN (SELECT id FROM scans WHERE "
-                "ts<strftime('%s','now','-30 days'))");
-            run("DELETE FROM roots WHERE scan IN (SELECT id FROM scans WHERE "
-                "ts<strftime('%s','now','-30 days'))");
-            for (auto sql : {"DELETE FROM scans WHERE ts<strftime('%s','now','-30 days')",
-                             "DELETE FROM samples WHERE ts<strftime('%s','now','-30 days')",
-                             "DELETE FROM receipts WHERE ts<strftime('%s','now','-30 days')"})
-                run(sql);
+            run("CREATE INDEX IF NOT EXISTS findings_scan ON findings(scan)");
+            run("CREATE TABLE IF NOT EXISTS node_cache(path TEXT PRIMARY KEY,stamp TEXT,"
+                "flags INTEGER,ts INTEGER)");
+            prune();
         } catch (...) {
             sqlite3_close(db);
             throw;
         }
+    }
+    void resume() {
+        run("BEGIN IMMEDIATE");
+        if (std::chrono::steady_clock::now() - last_prune >= std::chrono::hours(1)) prune();
+    }
+    void prune() {
+        last_prune = std::chrono::steady_clock::now();
+        run("DELETE FROM node_cache WHERE ts<strftime('%s','now','-30 days')");
+        run("DELETE FROM inventory_cache WHERE scan IN (SELECT id FROM scans WHERE "
+            "ts<strftime('%s','now','-30 days'))");
+        run("DELETE FROM findings WHERE scan IN (SELECT id FROM scans WHERE "
+            "ts<strftime('%s','now','-30 days'))");
+        run("DELETE FROM roots WHERE scan IN (SELECT id FROM scans WHERE "
+            "ts<strftime('%s','now','-30 days'))");
+        for (auto sql : {"DELETE FROM scans WHERE ts<strftime('%s','now','-30 days')",
+                         "DELETE FROM samples WHERE ts<strftime('%s','now','-30 days')",
+                         "DELETE FROM receipts WHERE ts<strftime('%s','now','-30 days')"})
+            run(sql);
     }
     void sample(const Volume& v) {
         run("INSERT INTO samples VALUES(strftime('%s','now'),?,?)",
@@ -262,8 +305,11 @@ struct Database {
     ~Database() { sqlite3_close(db); }
 };
 } // namespace
-void LocalStore::record_snapshot(const Snapshot& s) {
-    Database db;
+struct LocalStore::SnapshotWriter : Database {
+    SnapshotWriter() : Database(true) {}
+};
+namespace {
+void insert_snapshot(Database& db, const Snapshot& s) {
     db.run("INSERT INTO scans(ts,errors) VALUES(?,?)",
            {std::to_string(s.finished), std::to_string(s.errors)});
     auto id = std::to_string(sqlite3_last_insert_rowid(db.db));
@@ -279,8 +325,39 @@ void LocalStore::record_snapshot(const Snapshot& s) {
         const auto& root = s.summaries.begin()->second.identity;
         db.run("INSERT OR REPLACE INTO inventory_cache VALUES(?,?,?,?)",
                {root.root.string(), std::to_string(root.volume), std::to_string(root.inode), id});
+        if (!s.node_evidence.empty()) {
+            Statement save(db.db,
+                           "INSERT OR REPLACE INTO node_cache VALUES(?,?,?,strftime('%s','now'))");
+            for (const auto& [path, evidence] : s.node_evidence)
+                save.run({path.string(), evidence.stamp, std::to_string(evidence.flags)});
+            db.run("DELETE FROM node_cache WHERE rowid IN (SELECT rowid FROM node_cache "
+                   "ORDER BY rowid DESC LIMIT -1 OFFSET 4096)");
+        }
     }
     db.run("COMMIT");
+}
+} // namespace
+void LocalStore::record_snapshot(const Snapshot& s) {
+    if (s.summaries.empty()) {
+        Database db;
+        insert_snapshot(db, s);
+        return;
+    }
+    // Keep only the refresh writer warm. Receipts open the current path
+    // independently and never share an outstanding scan transaction.
+    std::lock_guard lock(write_guard);
+    try {
+        if (writer && writer->current()) {
+            writer->resume();
+        } else {
+            writer.reset();
+            writer = std::make_shared<SnapshotWriter>();
+        }
+        insert_snapshot(*writer, s);
+    } catch (...) {
+        writer.reset(); // Closing rolls back an unfinished transaction.
+        throw;
+    }
 }
 void LocalStore::record_volume(const Volume& v) {
     Database db;
@@ -366,15 +443,21 @@ std::shared_ptr<const Snapshot> LocalStore::cached_inventory(const ScanRequest& 
             raw, 1000,
             [](void* p) { return int(static_cast<const std::stop_token*>(p)->stop_requested()); },
             &token);
-        const char* sql = "SELECT s.ts,f.path,f.kind,f.allocated FROM inventory_cache c "
-                          "JOIN scans s ON s.id=c.scan JOIN findings f ON f.scan=s.id "
-                          "WHERE c.root=? AND c.device=? AND c.inode=? AND s.errors=0 AND "
-                          "s.ts>=strftime('%s','now','-30 days') ORDER BY f.rowid LIMIT ?";
+        // Pre-upgrade databases can still display the preview before the first write.
+        bool nodes = sqlite3_table_column_metadata(raw, "main", "node_cache", nullptr, nullptr, nullptr,
+                                                   nullptr, nullptr, nullptr) == SQLITE_OK;
+        std::string sql = "SELECT s.ts,f.path,f.kind,f.allocated";
+        if (nodes) sql += ",n.stamp,n.flags";
+        sql += " FROM inventory_cache c JOIN scans s ON s.id=c.scan JOIN findings f ON f.scan=s.id ";
+        if (nodes)
+            sql += "LEFT JOIN node_cache n ON n.path=f.path AND n.ts>=strftime('%s','now','-30 days') ";
+        sql += "WHERE c.root=? AND c.device=? AND c.inode=? AND s.errors=0 AND "
+               "s.ts>=strftime('%s','now','-30 days') ORDER BY f.rowid LIMIT ?";
         // All bound strings outlive the statement, including on early returns.
         const auto device = std::to_string(VolumeId(st.st_dev));
         const auto inode = std::to_string(st.st_ino);
         sqlite3_stmt* query = nullptr;
-        if (sqlite3_prepare_v2(raw, sql, -1, &query, nullptr) != SQLITE_OK) return {};
+        if (sqlite3_prepare_v2(raw, sql.c_str(), -1, &query, nullptr) != SQLITE_OK) return {};
         std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(query, sqlite3_finalize);
         auto bind = [&](int n, const std::string& value) {
             return sqlite3_bind_text(query, n, value.c_str(), -1, SQLITE_STATIC) == SQLITE_OK;
@@ -402,6 +485,13 @@ std::shared_ptr<const Snapshot> LocalStore::cached_inventory(const ScanRequest& 
                 return {};
             row.allocated = Bytes(bytes);
             row.partial = true;
+            if (nodes && row.kind == "Node" && sqlite3_column_type(query, 5) == SQLITE_INTEGER) {
+                auto flags = sqlite3_column_int64(query, 5);
+                auto stamp = column(4);
+                if (flags >= 0 && flags <= 3 && !stamp.empty() && stamp.size() <= 160)
+                    result->node_evidence.emplace(row.path,
+                                                  NodeEvidence{std::move(stamp), unsigned(flags)});
+            }
         }
         if (rc == SQLITE_DONE && !result->rows.empty()) return result;
     } catch (const std::exception&) {

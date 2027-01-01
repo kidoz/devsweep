@@ -17,6 +17,7 @@
 #include <nk/widgets/combo_box.h>
 #include <nk/widgets/data_table.h>
 #include <nk/widgets/dialog.h>
+#include <nk/widgets/label.h>
 #include <nk/widgets/progress_bar.h>
 #include <nk/widgets/text_area.h>
 #include <nk/widgets/text_field.h>
@@ -37,6 +38,8 @@ template <class T> T* find(nk::Widget* widget, std::string_view label = {}) {
     if (auto match = dynamic_cast<T*>(widget)) {
         if constexpr (std::is_same_v<T, nk::Button> || std::is_same_v<T, nk::CheckBox>) {
             if (match->label() == label) return match;
+        } else if constexpr (std::is_same_v<T, nk::Label>) {
+            if (match->text().starts_with(label)) return match;
         } else if constexpr (std::is_same_v<T, nk::TextArea>) {
             if (label.empty() || match->ensure_accessible().name() == label) return match;
         } else
@@ -145,8 +148,13 @@ return {api_version=2,id="demo",name="Demo",version=")"
             require(dialog && dialog->is_presented());
             auto* workers = find<nk::TextField>(dialog);
             auto* apply = find<nk::Button>(dialog, "Apply");
-            require(workers && apply);
+            auto* background = find<nk::CheckBox>(dialog, "Use background priority");
+            require(workers && apply && background);
+            require(find<nk::Label>(dialog, "Last scan") && find<nk::Label>(dialog, "Process peak") &&
+                    find<nk::Label>(dialog, "Reused "));
             if (stage == -2) {
+                require(!background->is_checked());
+                background->set_checked(true);
                 workers->set_text("0");
                 require(!apply->is_sensitive());
                 workers->set_text("1");
@@ -155,6 +163,7 @@ return {api_version=2,id="demo",name="Demo",version=")"
                 previous = session.snapshot().generation;
                 dialog->close(nk::DialogResponse::Accept);
             } else {
+                require(background->is_checked());
                 require(workers->text() == "1" && session.snapshot().generation > previous);
                 dialog->close(nk::DialogResponse::Cancel);
             }

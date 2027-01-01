@@ -44,6 +44,7 @@ class InventoryRules {
     std::optional<PluginIdentity> plugin;
     std::map<std::string, Parameter> parameters;
     bool reporting{}, incremental{};
+    virtual bool cache_hit() const { return false; }
     virtual Bytes peak_bytes() const { return 0; }
     virtual PluginAdvice report(const PluginTotals&) { return {}; }
     virtual bool self_test() { return false; }

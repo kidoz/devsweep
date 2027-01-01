@@ -10,13 +10,19 @@ struct BranchRefresh {
     std::set<fs::path> changes;
     DirectoryIndex next;
     std::set<fs::path> reused;
-    size_t hits{};
+    size_t hits{}, reused_entries{};
+};
+struct ManifestCache {
+    const NodeIndex* previous{};
+    NodeIndex updates;
+    size_t hits{}, limit{};
 };
 struct WalkControl {
     std::function<void(size_t)> report;
     std::function<void()> pace;
     BranchRefresh* branches{};
     size_t report_batch{256};
+    ManifestCache* manifests{};
 };
 Inventory scan(const fs::path&, const std::stop_token& = {}, WalkControl = {},
                const std::set<fs::path>& excluded = {}, RuleSet* rules = nullptr);
