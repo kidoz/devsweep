@@ -35,6 +35,8 @@ template <class T> T* find(nk::Widget* widget, std::string_view label = {}) {
     if (auto match = dynamic_cast<T*>(widget)) {
         if constexpr (std::is_same_v<T, nk::Button> || std::is_same_v<T, nk::CheckBox>) {
             if (match->label() == label) return match;
+        } else if constexpr (std::is_same_v<T, nk::TextArea>) {
+            if (label.empty() || match->ensure_accessible().name() == label) return match;
         } else
             return match;
     }
@@ -75,7 +77,12 @@ esac
     auto user_rule = root / ".devsweep/rules/extra.lua";
     fs::create_directories(user_rule.parent_path());
     fs::permissions(root / ".devsweep", fs::perms::owner_all);
-    std::ofstream(user_rule) << "return {api_version=2}";
+    std::ofstream(user_rule) << R"(return {api_version=3})";
+    auto plugin = user_rule.parent_path() / "site.lua";
+    std::ofstream(plugin) << R"(return {api_version=2,id="site",name="Site plugin",version="1.0.0",
+      parameters={priority=15},markers={},detect=function(d,p) if d.name=="generated" then
+        return {label="Generated site",classification="Output",score=p.priority} end end,
+      test=function(detect,p) return p.priority==83 end})";
     opts.request.rules = {root / "rules.lua"};
     std::ofstream(opts.request.rules.front())
         << R"(return {markers={},detect=function(d) if d.name=="generated" then return "Site" end end})";
@@ -208,25 +215,62 @@ esac
                 auto* extra = find<nk::CheckBox>(dialog, user_rule.string());
                 auto* validation = find<nk::Button>(dialog, "Validate selected");
                 require(first && first->is_checked() && extra && validation);
+                auto* site = find<nk::CheckBox>(dialog, plugin.string());
+                auto* options = find<nk::TextArea>(dialog, "Plugin options");
+                require(site && options);
                 if (stage == 5) {
+                    require(!site->is_checked());
+                    site->set_checked(true);
+                    options->set_text("missing-equals");
+                    require(!validation->is_sensitive());
+                    options->set_text("site.priority=83");
                     require(!extra->is_checked());
                     extra->set_checked(true);
                     require(validation->is_sensitive());
                     validation->on_clicked().emit();
                 } else {
-                    auto info = find<nk::TextArea>(dialog)->text();
+                    auto info = find<nk::TextArea>(dialog, "Rule diagnostics")->text();
+                    require(info.find("Test passed") != std::string::npos);
                     require(info.find("OK") != std::string::npos &&
                             info.find("api_version") != std::string::npos);
                     require(bool(window.inspector().capture_debug_screenshot()));
                     first->set_checked(false);
                     extra->set_checked(false);
-                    require(!validation->is_sensitive());
+                    auto* remember =
+                        find<nk::CheckBox>(dialog, "Save user file selection for --user-rules");
+                    require(remember && !remember->is_checked());
+                    remember->set_checked(true);
                     previous = session.snapshot().generation;
                     dialog->close(nk::DialogResponse::Accept);
                 }
                 ++stage;
                 return;
             }
+            if (stage == 7) {
+                require(table->model()->row_count() == 1);
+                table->selection_model()->select(0);
+                require(find<nk::TextArea>(window.child())->text().find("Score 83/100") !=
+                        std::string::npos);
+                require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
+                require(application.settings().load_settings().disabled_rules ==
+                        std::set<fs::path>{"extra.lua"});
+                click("Rules");
+                ++stage;
+                return;
+            }
+            if (stage == 8) {
+                require(dialog && dialog->is_presented());
+                auto* site = find<nk::CheckBox>(dialog, plugin.string());
+                require(site && site->is_checked());
+                site->set_checked(false);
+                require(!find<nk::Button>(dialog, "Validate selected")->is_sensitive());
+                previous = session.snapshot().generation;
+                dialog->close(nk::DialogResponse::Accept);
+                ++stage;
+                return;
+            }
+            require(application.settings().load_settings().disabled_rules ==
+                    std::set<fs::path>{"extra.lua"});
             require(table->model()->row_count() == 0 && !session.snapshot().providers.contains("Lua"));
 #else
             require(!find<nk::Button>(window.child(), "Rules"));

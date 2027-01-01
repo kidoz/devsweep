@@ -22,7 +22,8 @@ size_t changed_resources(const Snapshot& previous, const Snapshot& fresh) {
         }
         auto& old = *it->second;
         if (old.id != row.id || old.latest != row.latest || old.allocated != row.allocated ||
-            old.fingerprint != row.fingerprint || old.owners != row.owners)
+            old.fingerprint != row.fingerprint || old.owners != row.owners || old.kind != row.kind ||
+            old.plugin != row.plugin)
             ++changed;
         prior.erase(it);
     }

@@ -2,6 +2,7 @@
 #include "resources.hpp"
 #include "rule_service.hpp"
 #include "state.hpp"
+#include <algorithm>
 #include <charconv>
 namespace devsweep {
 Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& store, bool desktop,
@@ -22,12 +23,49 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
     };
     o.command = desktop ? "scan" : next();
     auto& r = o.request;
+    if (o.command == "plugins") {
+        auto action = next();
+        if (action == "validate")
+            o.command = "rules";
+        else {
+            if (!rules || !rules->rules_enabled())
+                throw std::runtime_error("Lua inventory rules disabled in this build");
+            auto files = rules->user_rules();
+            r.settings = store.load_settings();
+            auto previous = r.settings;
+            if (action != "list" && action != "enable" && action != "disable")
+                throw std::runtime_error("Expected plugins list, enable, disable or validate");
+            while (i < argc) {
+                auto arg = next();
+                if (arg == "--json")
+                    o.json = true;
+                else if (arg == "--log-json")
+                    o.log_json = true;
+                else {
+                    if (action == "list" || arg.starts_with("--"))
+                        throw std::runtime_error("Unexpected plugins argument");
+                    auto found = std::find_if(files.begin(), files.end(),
+                                              [&](const auto& p) { return p.filename() == arg; });
+                    if (found == files.end())
+                        throw std::runtime_error("Expected a filename from plugins list");
+                    add_rule_file(r.rules, *found);
+                    if (action == "enable")
+                        r.settings.disabled_rules.erase(arg);
+                    else
+                        r.settings.disabled_rules.insert(arg);
+                }
+            }
+            if (action == "list")
+                r.rules = std::move(files);
+            else if (r.rules.empty())
+                throw std::runtime_error("Specify a plugin filename");
+            if (previous != r.settings) store.save_settings({previous, r.settings});
+            return o;
+        }
+    } else if (o.command == "rules" && next() != "validate")
+        throw std::runtime_error("Expected rules validate");
     const bool validate = o.command == "rules";
-    if (validate) {
-        if (next() != "validate") throw std::runtime_error("Expected rules validate");
-    } else {
-        r.settings = store.load_settings();
-    }
+    if (!validate) r.settings = store.load_settings();
     bool user_rules = false;
     if ((desktop || o.command == "history") && i == argc) return o;
     if (!validate && o.command != "scan" && o.command != "clean" && o.command != "monitor" &&
@@ -44,6 +82,8 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
             o.log_json = true;
         else if (o.command == "history")
             throw std::runtime_error("Unknown history option");
+        else if (arg == "--plugin-option" && o.command != "monitor")
+            add_plugin_option(r.plugin_options, next());
         else if (arg == "--rules" && o.command != "monitor") {
             auto file = next();
             if (file.starts_with("--")) throw std::runtime_error("Missing rules file");
@@ -96,11 +136,16 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
     if (user_rules || (validate && r.rules.empty())) {
         auto files = rules->user_rules();
         if (files.empty()) throw std::runtime_error("No rules found in ~/.devsweep/rules");
+        if (validate) r.settings = store.load_settings();
         for (const auto& file : files)
-            add_rule_file(r.rules, file);
+            if (!r.settings.disabled_rules.contains(file.filename())) add_rule_file(r.rules, file);
+        if (validate && r.rules.empty()) throw std::runtime_error("No enabled plugins");
     }
+    if (r.rules.empty() && !r.plugin_options.empty())
+        throw std::runtime_error("Select rules for plugin options");
     if (validate || o.command == "history" ||
-        (desktop && r.roots.empty() && !persist && (!r.rules.empty() || (o.log_json && argc == 2))))
+        (desktop && r.roots.empty() && !persist &&
+         (user_rules || !r.rules.empty() || (o.log_json && argc == 2))))
         return o;
     if (r.roots.empty() || ((o.command == "clean" || o.command == "preview") && o.selections.empty()))
         throw std::runtime_error("Specify roots and explicitly select cleanup items");

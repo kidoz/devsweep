@@ -45,7 +45,7 @@ bool within(const fs::path& path, const fs::path& root) {
            std::mismatch(root.begin(), root.end(), path.begin(), path.end()).first == root.end();
 }
 bool eligible(const Finding& f, Policy policy) {
-    return f.action && !f.pinned && !f.partial && !f.unsafe &&
+    return f.action && !f.custom && !f.plugin && !f.pinned && !f.partial && !f.unsafe &&
            (f.category != Category::Projects ||
             (f.latest && f.latest <= std::time(nullptr) - 86400LL * policy.days));
 }
@@ -60,6 +60,9 @@ void rank(Snapshot& inventory) {
             if (left != right) return left > right;
         }
         if (a.allocated != b.allocated) return a.allocated > b.allocated;
+        auto left_score = a.plugin ? a.plugin->score : 0U;
+        auto right_score = b.plugin ? b.plugin->score : 0U;
+        if (left_score != right_score) return left_score > right_score;
         return a.path < b.path;
     });
 }

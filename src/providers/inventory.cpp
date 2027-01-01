@@ -312,10 +312,17 @@ struct Walker {
                 auto match = rules->detect(path.filename().native(), markers.custom, parent.custom);
                 if (!match.label.empty()) {
                     local.custom = true;
+                    local.plugin = std::move(match.plugin);
                     local.kind = "Lua: " + match.label;
                     local.owners = {path.parent_path()};
                     local.evidence =
                         "Custom inventory rule • " + local.kind + " • " + display(match.file.string());
+                    if (local.plugin) {
+                        auto& p = *local.plugin;
+                        local.evidence = p.classification + " • Score " + std::to_string(p.score) +
+                                         "/100 • " + p.provider.name + " (" + p.provider.id + " " +
+                                         p.provider.version + ") • " + local.evidence;
+                    }
                     local.consequence = "Inspect manually. No cleanup action.";
                     candidate = &local;
                 }

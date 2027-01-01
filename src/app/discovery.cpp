@@ -102,7 +102,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                 if (stop.stop_requested()) return;
                 try {
                     previous = 0;
-                    RuleSet rules;
+                    RuleSet rules(req.plugin_options);
                     for (const auto& [path, source] : sources) {
                         if (stop.stop_requested()) return;
                         try {
@@ -111,9 +111,16 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                             rules.issues.push_back(display(path.string()) + " • " + e.what());
                         }
                     }
+                    if (auto error = rules.bindings.error(); !error.empty())
+                        rules.issues.push_back(error);
                     auto part =
                         files.scan(root, stop, progress, excluded, sources.empty() ? nullptr : &rules);
                     std::lock_guard lock(guard);
+                    for (const auto& [plugin, available] : rules.bindings.available) {
+                        auto& status = s.providers["Lua/" + plugin];
+                        if (!available || status.empty())
+                            status = available ? "Available" : "Incomplete inventory";
+                    }
                     rules_failed |= !rules.issues.empty();
                     s.errors += rules.issues.size();
                     s.issues.insert(s.issues.end(), rules.issues.begin(), rules.issues.end());

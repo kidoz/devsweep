@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::cerr << e.what()
                   << "\nUsage: devsweep-desktop ROOT... [--trust-cargo] [--rules FILE]... "
-                     "[--user-rules] [--caches] "
+                     "[--user-rules] [--plugin-option ID.KEY=VALUE] [--caches] "
                      "[--docker] [--temp] "
                      "[--log-json]\n";
         return 2;

@@ -47,6 +47,10 @@ void validate(const Settings& settings) {
         throw std::runtime_error("Invalid monitor interval");
     for (const auto& [_, bytes] : settings.targets)
         if (bytes > Settings::max_target_gib * GiB) throw std::runtime_error("Invalid target");
+    for (const auto& name : settings.disabled_rules)
+        if (name != name.filename() || name.extension() != ".lua" || name.native().starts_with('.') ||
+            name.native().find('\0') != std::string::npos)
+            throw std::runtime_error("Invalid disabled plugin filename");
     for (const auto& pin : settings.pins)
         if (!pin.is_absolute() || pin.native().find('\0') != std::string::npos)
             throw std::runtime_error("Invalid pin");
@@ -73,7 +77,8 @@ Settings LocalStore::load_settings() {
     std::istringstream in(std::move(data));
     std::string key;
     if (!(in >> key)) throw std::runtime_error("Missing settings version");
-    if (key == "devsweep-2") {
+    bool plugins = key == "devsweep-3";
+    if (plugins || key == "devsweep-2") {
         if (!(in >> key) || key != "monitor-seconds")
             throw std::runtime_error("Missing monitor interval");
         auto seconds = read_number(in);
@@ -82,7 +87,11 @@ Settings LocalStore::load_settings() {
     } else if (key != "devsweep-1")
         throw std::runtime_error("Unsupported settings version");
     while (in >> key) {
-        if (key == "pin") {
+        if (plugins && key == "disabled-rule") {
+            std::string name;
+            if (!(in >> std::quoted(name)) || !settings.disabled_rules.insert(name).second)
+                throw std::runtime_error("Invalid disabled plugin");
+        } else if (key == "pin") {
             std::string pin;
             if (!(in >> std::quoted(pin))) throw std::runtime_error("Invalid pin");
             settings.pins.insert(pin);
@@ -107,7 +116,10 @@ void LocalStore::save_settings(SettingsChange change) {
         throw std::runtime_error("Settings changed. Reopen before editing.");
     std::ostringstream out;
     out.exceptions(std::ios::badbit | std::ios::failbit);
-    out << "devsweep-2\nmonitor-seconds " << settings.monitor_interval.count() << '\n';
+    out << (settings.disabled_rules.empty() ? "devsweep-2" : "devsweep-3") << "\nmonitor-seconds "
+        << settings.monitor_interval.count() << '\n';
+    for (const auto& file : settings.disabled_rules)
+        out << "disabled-rule " << std::quoted(file.string()) << "\n";
     for (auto& path : settings.pins)
         out << "pin " << std::quoted(path.string()) << "\n";
     for (auto& [id, target] : settings.targets)

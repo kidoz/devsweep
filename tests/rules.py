@@ -93,6 +93,15 @@ class Validation(Fixture):
         if disabled:
             self.assertIn("disabled", self.validate(self.script, status=2)["message"])
             self.invoke("--user-rules", rules=False, status=2)
+            result = subprocess.run(
+                [cli, "plugins", "list", "--json"],
+                env={**os.environ, "HOME": str(self.home)},
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("disabled", json.loads(result.stdout)["message"])
         self.assertFalse((self.home / ".devsweep").exists())
 
 
@@ -101,12 +110,13 @@ class RuleSets(Fixture):
     def test_validate_contracts(self):
         other = self.home / "other.lua"
         self.assertIn("OK", self.validate(self.script, plain=True))
-        for version in ("0", "2", '"1"', "1.0", "false"):
+        for version in ("0", "3", '"1"', "1.0", "false"):
             other.write_text(
                 rule.replace("markers =", f"api_version={version}, markers =")
             )
             result = self.validate(self.script, other, status=1)
-            self.assertEqual(result["api_version"], 1)
+            self.assertEqual(result["api_version"], 2)
+            self.assertEqual(result["rules"][0]["api_version"], 1)
             self.assertEqual(result["type"], "rules")
             self.assertFalse(result["valid"])
             good, bad = result["rules"]
@@ -285,6 +295,252 @@ class Rules(Fixture):
         self.script.unlink()
         self.script.write_bytes(b" " * 65537)
         self.invoke(status=2)
+
+
+@unittest.skipIf(disabled, "built without Lua")
+class Plugins(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.example = (
+            Path(__file__).resolve().parents[1] / "docs/examples/plugins/site.lua"
+        )
+        self.script.write_text(self.example.read_text())
+        self.site = self.root / "public"
+        (self.site / "assets").mkdir(parents=True)
+        (self.site / "index.html").touch()
+
+    def manage(self, *args, status=0):
+        proc = subprocess.run(
+            [cli, "plugins", *args, "--json", "--log-json"],
+            env={**os.environ, "HOME": str(self.home)},
+            timeout=8,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
+        self.assertNotIn(str(self.home), proc.stderr)
+        self.assertNotIn(".lua", proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_metadata_and_self_test(self):
+        report = self.manage("validate", self.example)
+        self.assertTrue(report["valid"])
+        (item,) = report["rules"]
+        self.assertEqual(item["api_version"], 2)
+        self.assertEqual(
+            item["plugin"],
+            {
+                "api_version": 2,
+                "id": "site",
+                "name": "Static site output",
+                "version": "1.0.0",
+            },
+        )
+        self.assertTrue(item["test_passed"])
+        self.assertEqual(
+            item["parameters"],
+            {"priority": "integer", "require_assets": "boolean", "folder": "string"},
+        )
+        self.assertIn("Test passed", self.validate(self.example, plain=True))
+        self.assertFalse((self.home / ".devsweep").exists())
+
+    def test_plugin_types_and_inspect_only(self):
+        snapshot = self.invoke()
+        self.assertEqual(snapshot["providers"]["Lua/site"], "Available")
+        (row,) = snapshot["resources"]
+        self.assertEqual(row["classification"], "Generated site")
+        self.assertEqual(row["score"], 60)
+        self.assertEqual(row["plugin"]["id"], "site")
+        self.assertEqual(row["path"], str(self.site))
+        self.assertFalse(row["eligible"])
+        self.assertIsNone(row["estimated_bytes"])
+        for command in ["preview", "clean"]:
+            error = self.invoke(
+                "--select", self.site, "--days", "0", command=command, status=2
+            )
+            self.assertIn("inspect-only", error["message"])
+        (self.site / "assets").rmdir()
+        self.assertEqual(self.invoke()["resources"], [])
+        new = self.root / "not public"
+        self.site.rename(new)
+        opts = [
+            "--plugin-option",
+            "site.folder=not public",
+            "--plugin-option",
+            "site.require_assets=false",
+            "--plugin-option",
+            "site.priority=100",
+        ]
+        (row,) = self.invoke(*opts)["resources"]
+        self.assertEqual((row["path"], row["score"]), (str(new), 100))
+        (new / "index.html").unlink()
+        self.assertEqual(self.invoke(*opts)["resources"], [])
+        self.assertTrue(self.validate(self.script, *opts)["valid"])
+        self.assertEqual(self.invoke()["resources"], [])
+
+    def test_settings_and_nonexecuting_management(self):
+        directory = self.home / ".devsweep/rules"
+        self.assertEqual(self.manage("list")["plugins"], [])
+        self.invoke("--pin", self.root, "--monitor-seconds", "45", rules=False)
+        settings = directory.parent / "settings"
+        before = settings.read_text()
+        directory.mkdir()
+        (directory / "broken.lua").write_text("while true do end")
+        (directory / "site.lua").write_text(self.example.read_text())
+        self.assertEqual(
+            self.manage("list")["plugins"],
+            [
+                {"file": "broken.lua", "enabled": True},
+                {"file": "site.lua", "enabled": True},
+            ],
+        )
+        for arg in ("../site.lua", "missing.lua", "site.lua/"):
+            self.manage("disable", "site.lua", arg, status=2)
+        self.assertEqual(settings.read_text(), before)
+        self.manage("disable", "broken.lua")
+        self.assertIn("devsweep-3", settings.read_text())
+        self.assertIn("monitor-seconds 45", settings.read_text())
+        self.assertFalse(self.manage("list")["plugins"][0]["enabled"])
+        self.assertTrue(self.validate()["valid"])
+        self.assertEqual(self.invoke(rules=False)["resources"], [])
+        (row,) = self.invoke("--user-rules", rules=False)["resources"]
+        self.assertTrue(row["pinned"])
+        self.manage("disable", "site.lua")
+        self.assertEqual(self.invoke("--user-rules", rules=False)["resources"], [])
+        self.validate(status=2)
+        self.assertTrue(self.validate(directory / "site.lua")["valid"])
+        self.manage("enable", "site.lua", "broken.lua")
+        self.assertEqual(settings.read_text(), before)
+        self.assertFalse(self.validate(status=1)["valid"])
+
+    def test_invalid_configuration(self):
+        for arg in (
+            "site.x",
+            "site.=x",
+            "bad key.x=x",
+            "site.a=one\ntwo",
+            "site.folder=" + "x" * 129,
+        ):
+            self.validate(self.script, "--plugin-option", arg, status=2)
+        for arg in (
+            "site.require_assets=1",
+            "site.priority=2147483648",
+            "site.priority=1.5",
+            "other.key=x",
+            "site.unknown=private-string",
+        ):
+            result = self.validate(self.script, "--plugin-option", arg, status=1)
+            self.assertFalse(result["valid"])
+            self.assertNotIn("private-string", str(result))
+            self.invoke("--plugin-option", arg, status=1)
+        self.invoke(
+            "--plugin-option",
+            "site.priority=1",
+            "--plugin-option",
+            "site.priority=2",
+            status=2,
+        )
+        self.invoke("--plugin-option", "site.priority=2", rules=False, status=2)
+        self.invoke(
+            "--plugin-option",
+            "site.priority=2",
+            command="monitor",
+            rules=False,
+            status=2,
+        )
+
+    def test_reject_bad_descriptors(self):
+        for field in (
+            'id="Bad"',
+            'id="a.b"',
+            'version="1.0"',
+            'version="01.0.0"',
+            'name=" "',
+            "parameters={k={}}",
+            "parameters={k=1.0}",
+            "parameters={k=2147483648}",
+            "parameters={[1]=true}",
+            "parameters={" + ",".join(f"p{i}=1" for i in range(17)) + "}",
+            'action="remove"',
+            "test=true",
+        ):
+            with self.subTest(field=field):
+                self.script.write_text(
+                    'return {api_version=2,id="fixture",name="Fixture",version="1.0.0",markers={},detect=function() end,'
+                    + field
+                    + "}"
+                )
+                self.assertFalse(self.validate(self.script, status=1)["valid"])
+
+    def test_isolate_failed_results_and_duplicate_ids(self):
+        bad = self.home / "first.lua"
+        for result in (
+            '"label"',
+            '{label="x"}',
+            '{label="x",classification="output",score=55,action="delete"}',
+            '{label="x",classification="output",score=0,path="elsewhere"}',
+            *(
+                '{label="x",classification="output",score=' + score + "}"
+                for score in ("-1", "101", "0.5", '"1"')
+            ),
+        ):
+            bad.write_text(
+                'return {api_version=2,id="bad",name="Bad",version="1.0.0",markers={},detect=function() return '
+                + result
+                + " end}"
+            )
+            self.validate(bad, status=1)
+            snapshot = self.invoke(
+                "--rules", bad, "--rules", self.script, rules=False, status=1
+            )
+            self.assertEqual(snapshot["errors"], 1)
+            self.assertEqual(snapshot["providers"]["Lua/bad"], "Incomplete inventory")
+            self.assertEqual(snapshot["providers"]["Lua/site"], "Available")
+            self.assertEqual(snapshot["resources"][0]["plugin"]["id"], "site")
+        self.assertIn(
+            "Duplicate",
+            self.validate(self.script, self.example, status=1)["rules"][1]["error"],
+        )
+        snap = self.invoke("--rules", self.example, status=1)
+        self.assertEqual(len(snap["resources"]), 1)
+
+    def test_independent_configuration_and_score_order(self):
+        other = self.home / "other.lua"
+        other.write_text(
+            self.example.read_text().replace('id = "site"', 'id = "another"')
+        )
+        (self.root / "z-site" / "assets").mkdir(parents=True)
+        (self.root / "z-site" / "index.html").touch()
+        rows = self.invoke(
+            "--rules",
+            other,
+            "--plugin-option",
+            "another.folder=z-site",
+            "--plugin-option",
+            "another.priority=99",
+            "--plugin-option",
+            "site.priority=0",
+        )["resources"]
+        self.assertEqual([r["score"] for r in rows], [99, 0])
+        self.assertEqual([r["plugin"]["id"] for r in rows], ["another", "site"])
+
+    def test_self_test_is_explicit_and_bounded(self):
+        for body in (
+            "return false",
+            "return 1",
+            "while true do end",
+            "return os.execute('secret')",
+        ):
+            self.script.write_text(
+                'return {api_version=2,id="check",name="Check",version="1.0.0",markers={}, detect=function() end, test=function() '
+                + body
+                + " end}"
+            )
+            self.assertEqual(self.invoke()["errors"], 0)
+            report = self.validate(self.script, status=1)
+            self.assertNotIn("secret", str(report))
+            self.assertFalse(report["valid"])
 
 
 @unittest.skipIf(disabled, "built without Lua")

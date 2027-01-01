@@ -68,6 +68,17 @@ enum class Category : std::uint8_t { Projects, Caches, Docker, Temporary };
 struct Link {
     Bytes blocks{}, count{}, total{};
 };
+struct PluginIdentity {
+    std::string id, name, version;
+    bool operator==(const PluginIdentity&) const = default;
+};
+struct PluginFinding {
+    PluginIdentity provider;
+    std::string classification;
+    unsigned score{};
+    bool operator==(const PluginFinding&) const = default;
+};
+using PluginOptions = std::map<std::string, std::map<std::string, std::string>>;
 struct Finding {
     ResourceId id;
     fs::path path;
@@ -79,6 +90,7 @@ struct Finding {
     std::time_t latest{};
     bool partial{}, unsafe{}, pinned{}, size_known{true}, custom{};
     std::optional<Operation> action;
+    std::optional<PluginFinding> plugin;
     VolumeId volume() const;
     std::string status() const;
 };
@@ -102,6 +114,7 @@ struct Settings {
         return interval >= std::chrono::seconds(5) && interval <= std::chrono::hours(24);
     }
     std::set<fs::path> pins;
+    std::set<fs::path> disabled_rules;
     std::map<VolumeId, Bytes> targets;
     std::chrono::seconds monitor_interval{default_interval};
     Bytes target(VolumeId id) const {
@@ -112,10 +125,12 @@ struct Settings {
 };
 inline constexpr size_t max_rule_files = 16;
 inline constexpr int rule_api_version = 1;
+inline constexpr int plugin_api_version = 2;
 struct ScanRequest {
     std::vector<fs::path> roots;
     Settings settings;
     std::vector<fs::path> rules;
+    PluginOptions plugin_options;
     bool caches{}, docker{}, temporary{}, trust_cargo{};
     std::chrono::milliseconds timeout{10000};
 };

@@ -79,6 +79,14 @@ void volume(Object obj, const Volume& v) {
     number(obj, "target_bytes", v.target);
     number(obj, "gap_bytes", v.gap());
 }
+void identity(Object obj, const PluginIdentity& plugin) {
+    auto provider = json_object_new_object();
+    put(obj, "plugin", provider);
+    put(provider, "id", plugin.id);
+    put(provider, "name", plugin.name);
+    put(provider, "version", plugin.version);
+    number(provider, "api_version", plugin_api_version);
+}
 void snapshot(Object obj, const Snapshot& s, const Options& options) {
     number(obj, "generation", s.generation);
     number(obj, "started", s.started);
@@ -104,6 +112,11 @@ void snapshot(Object obj, const Snapshot& s, const Options& options) {
         if (!matches_age(f, options)) continue;
         auto row = item(rows);
         put(row, "kind", f.kind);
+        if (f.plugin) {
+            identity(row, f.plugin->provider);
+            put(row, "classification", f.plugin->classification);
+            number(row, "score", f.plugin->score);
+        }
         put(row, "path", f.path.string());
         paths(row, "owners", f.owners);
         put(row, "evidence", f.evidence);
@@ -140,12 +153,14 @@ void Diagnostics::event(const char* type, size_t count, const char* status,
     output << encode(doc) << '\n';
 }
 void Diagnostics::scan(const Snapshot& s) {
-    for (const auto& [name, value] : s.providers)
+    for (const auto& [name, value] : s.providers) {
+        if (name.starts_with("Lua/")) continue;
         event("provider", 0,
               value == "Available"            ? "available"
               : value == "No populated cache" ? "empty"
                                               : "limited",
               name);
+    }
     event("scan", s.rows.size(), s.interrupted ? "interrupted" : s.errors ? "partial" : "complete");
 }
 void Diagnostics::cleanup(const Receipt& receipt) {
@@ -164,15 +179,35 @@ std::string report(const Event& e) {
     if (e.sample) volume(doc.get(), *e.sample);
     return encode(doc);
 }
+std::string plugin_report(const ScanRequest& request) {
+    auto doc = document("plugins");
+    auto entries = list(doc.get(), "plugins");
+    for (const auto& path : request.rules) {
+        auto row = item(entries);
+        put(row, "file", path.filename().string());
+        flag(row, "enabled", !request.settings.disabled_rules.contains(path.filename()));
+    }
+    return encode(doc);
+}
 std::string report(const RuleReport& result) {
     auto doc = document("rules");
     auto root = doc.get();
-    number(root, "api_version", rule_api_version);
+    number(root, "api_version", plugin_api_version);
+    if (!result.error.empty()) put(root, "error", result.error);
     flag(root, "valid", result.valid());
     auto entries = list(root, "rules");
     for (const auto& check : result.checks) {
         auto row = item(entries);
         put(row, "path", check.file.string());
+        if (check.error.empty()) number(row, "api_version", check.api_version());
+        if (check.plugin) {
+            identity(row, *check.plugin);
+            if (check.tested) flag(row, "test_passed", true);
+            auto params = json_object_new_object();
+            put(row, "parameters", params);
+            for (const auto& [key, type] : check.parameters)
+                put(params, key.c_str(), type);
+        }
         flag(row, "valid", check.error.empty());
         put(row, "error", check.error);
     }

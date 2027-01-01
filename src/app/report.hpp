@@ -6,6 +6,7 @@
 
 namespace devsweep {
 struct RuleReport;
+std::string plugin_report(const ScanRequest&);
 std::string report(const RuleReport&);
 bool matches_age(const Finding&, const Options&);
 std::string report(const History&);

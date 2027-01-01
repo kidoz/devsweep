@@ -97,7 +97,7 @@ struct VirtualRunner final : ProcessRunner {
 };
 
 struct FakeRules final : InventoryRules {
-    std::string detect(std::string_view, RuleMarkers, RuleMarkers) override { return "Fake"; }
+    Detection detect(std::string_view, RuleMarkers, RuleMarkers) override { return {"Fake", {}}; }
 };
 void exercise_rules() {
     VirtualFiles files;

@@ -15,6 +15,16 @@ struct RuleMarkers {
     std::uint32_t files{}, directories{};
 };
 
+inline constexpr size_t max_plugin_parameters = 16;
+bool valid_plugin_key(std::string_view);
+bool valid_plugin_text(std::string_view);
+
+using Parameter = std::variant<bool, int, std::string>;
+struct Detection {
+    std::string label;
+    std::optional<PluginFinding> plugin;
+};
+
 // Only the walker owns paths, measurements, identities and cleanup capabilities.
 class InventoryRules {
   protected:
@@ -23,7 +33,21 @@ class InventoryRules {
   public:
     virtual ~InventoryRules() = default;
     std::uint32_t marker(std::string_view name) const;
-    virtual std::string detect(std::string_view name, RuleMarkers here, RuleMarkers parent) = 0;
+    std::optional<PluginIdentity> plugin;
+    std::map<std::string, Parameter> parameters;
+    virtual bool self_test() { return false; }
+    virtual Detection detect(std::string_view name, RuleMarkers here, RuleMarkers parent) = 0;
+};
+
+// A selection has an independent option namespace for each provider.
+class PluginBindings {
+    const PluginOptions& options;
+
+  public:
+    std::map<std::string, bool> available;
+    explicit PluginBindings(const PluginOptions& options) : options(options) {}
+    void bind(InventoryRules&);
+    std::string error() const;
 };
 
 // Each worker gets an independent state for each root.
@@ -34,6 +58,7 @@ using MarkerSets = std::array<RuleMarkers, max_rule_files>;
 struct RuleMatch {
     std::string label;
     fs::path file;
+    std::optional<PluginFinding> plugin;
 };
 
 // The indices in the marker arrays belong to this root's interpreters.
@@ -46,6 +71,8 @@ class RuleSet {
     std::vector<Entry> entries;
 
   public:
+    PluginBindings bindings;
+    explicit RuleSet(const PluginOptions& options) : bindings(options) {}
     std::vector<std::string> issues;
     void add(const fs::path&, std::unique_ptr<InventoryRules>);
     void observe(MarkerSets&, std::string_view, bool directory) const;

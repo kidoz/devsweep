@@ -64,8 +64,21 @@ int main(int argc, char** argv) {
         auto o = application.parse(argc, argv);
         json = o.json;
         log = o.log_json;
+        if (o.command == "plugins") {
+            if (log) diagnostics.event("plugins", o.request.rules.size(), "complete");
+            if (json)
+                std::cout << plugin_report(o.request) << '\n';
+            else
+                for (const auto& path : o.request.rules)
+                    std::cout << (o.request.settings.disabled_rules.contains(path.filename())
+                                      ? "Disabled  "
+                                      : "Enabled   ")
+                              << display(path.filename().string()) << '\n';
+            return 0;
+        }
         if (o.command == "rules") {
-            auto result = application.rules().validate_rules(o.request.rules, {});
+            auto result =
+                application.rules().validate_rules(o.request.rules, {}, o.request.plugin_options);
             bool valid = result.valid();
             if (log) diagnostics.event("rules", result.checks.size(), valid ? "valid" : "invalid");
             if (json)
@@ -179,14 +192,17 @@ int main(int argc, char** argv) {
         else if (!log)
             std::cerr << display(e.what())
                       << "\nUsage: devsweep scan|monitor|preview|clean ROOT... [--select PATH_OR_ID] "
-                         "[--rules FILE]... [--user-rules] [--caches] [--docker] [--temp] "
+                         "[--rules FILE]... [--user-rules] [--plugin-option ID.KEY=VALUE] [--caches] "
+                         "[--docker] [--temp] "
                          "[--trust-cargo] [--days N] "
                          "[--pin PATH] "
                          "[--unpin PATH] "
                          "[--target-gib N] [--monitor-seconds N] [--progress] [--timeout-ms N] [--json] "
                          "[--log-json]\n       "
                          "devsweep history [--json] [--log-json]\n       "
-                         "devsweep rules validate [FILE...] [--user-rules] [--json] [--log-json]\n";
+                         "devsweep rules validate [FILE...] [--user-rules] [--plugin-option "
+                         "ID.KEY=VALUE] [--json] [--log-json]\n       "
+                         "devsweep plugins list|enable|disable [FILENAME...] [--json] [--log-json]\n";
         return 2;
     }
 }
