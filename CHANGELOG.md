@@ -1,5 +1,11 @@
 # DevSweep changes
 
+## 0.7.0
+
+- Manage local Lua plugins in the desktop, update or roll back packages and save typed plugin settings.
+- Show diagnostics and add inspection-only detectors for Angular, Astro, Nuxt, Mix, SwiftPM and Zig.
+- Keep deep scans within the desktop worker stack and report Linux watch invalidation before rescanning.
+
 ## 0.6.0
 
 - Add a local Lua package catalog, SDK template, dependency checks and installation management.
