@@ -22,6 +22,7 @@ return {
   name = ")" +
            id + R"(",
   version = "1.0.0",
+  incremental = true,
   markers = {"site.toml"},
   parameters = {folder = "public"},
   detect = function(d, params)

@@ -152,8 +152,7 @@ struct MarkerFile {
     }
 };
 
-// Only these two descriptive flags survive a restart. Always reopen the
-// manifest without following links and measure node_modules from scratch.
+// Reopen the manifest without following links before reusing its descriptive flags.
 unsigned node_flags(const fs::path& modules, ManifestCache* cache) {
     MarkerFile file(modules.parent_path() / "package.json");
     if (file.fd < 0) return 0;
@@ -345,6 +344,7 @@ struct Walker {
     }
     bool reuse(BranchRefresh& cache, const fs::path& path, ino_t inode, Finding* active) {
         if (!cache.previous) return false;
+        if (cache.restarting && (!active || active->kind != "Node")) return false;
         auto found = cache.previous->find(key(path));
         if (found == cache.previous->end()) return false;
         const auto& saved = found->second;
@@ -391,6 +391,7 @@ struct Walker {
         summary.links = result.links_skipped;
         summary.mounts = result.mounts_skipped;
         summary.measured = active != nullptr;
+        summary.node = active && active->kind == "Node";
         if (active) {
             summary.logical = active->logical;
             summary.allocated = active->allocated;

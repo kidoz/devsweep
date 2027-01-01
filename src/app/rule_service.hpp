@@ -7,7 +7,7 @@ struct RuleCheck {
     std::string error;
     std::optional<PluginIdentity> plugin;
     std::map<std::string, std::string> parameters;
-    bool tested{};
+    bool tested{}, incremental{};
     std::map<std::string, Parameter> configured;
     int api_version() const { return plugin ? plugin_api_version : rule_api_version; }
 };

@@ -2,10 +2,12 @@
 #include "report.hpp"
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <csignal>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
 
@@ -117,8 +119,14 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, [](int) { interrupted = true; });
         std::stop_source source;
         std::jthread watch([&](const std::stop_token& token) {
+            // Keep SIGINT handling async-signal-safe, but wake immediately
+            // on normal completion instead of waiting out the polling period.
+            std::mutex guard;
+            std::condition_variable_any timer;
+            std::unique_lock lock(guard);
             while (!token.stop_requested() && !interrupted)
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                timer.wait_for(lock, token, std::chrono::milliseconds(25),
+                               [] { return interrupted.load(); });
             if (interrupted) source.request_stop();
         });
         auto stop = source.get_token();

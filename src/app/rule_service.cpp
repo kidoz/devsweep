@@ -70,6 +70,7 @@ std::string RuleReport::text() const {
     for (const auto& check : checks) {
         result +=
             check.error.empty() ? "OK  •  API " + std::to_string(check.api_version()) : check.error;
+        if (check.error.empty()) result += check.incremental ? "  •  Incremental" : "  •  Full scan";
         if (check.plugin) {
             result += "  •  " + check.plugin->name + " (" + check.plugin->id + " " +
                       check.plugin->version + ")";
@@ -101,6 +102,7 @@ RuleReport LocalInventory::validate_rules(std::span<const fs::path> paths, const
         try {
             auto detector = source.create(create_rules, stop, kib);
             check.plugin = detector->plugin;
+            check.incremental = detector->incremental;
             for (const auto& [key, value] : detector->parameters)
                 check.parameters[key] = parameter_type(value);
             apply_saved(*detector, source.file, saved);

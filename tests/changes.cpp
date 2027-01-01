@@ -1,6 +1,7 @@
 #include "changes.hpp"
 #include <fstream>
 #include <iostream>
+#include <sys/stat.h>
 #include <unistd.h>
 using namespace devsweep;
 namespace {
@@ -93,6 +94,24 @@ int main() try {
         std::ofstream(b / "only-there") << "write";
         wait_for([&] { return feed.take().paths.contains(b / "only-there"); });
     }
+#ifdef __APPLE__
+    {
+        auto project = root / "new", state = root / "state";
+        fs::create_directory(state);
+        fs::permissions(state, fs::perms::owner_all);
+        struct stat st{};
+        if (stat(project.c_str(), &st)) return 1;
+        auto saved = checkpoint({project, {}, VolumeId(st.st_dev), st.st_ino});
+        saved.leaves.emplace("leaf", DirectorySummary{});
+        std::ofstream(project / "offline") << "changed";
+        auto replay = replay_changes(project, state, saved, {});
+        if (!replay.all && !replay.paths.contains(project / "offline")) return 1;
+        if (!fs::is_empty(state) || !replay_changes(project, project, saved, {}).all) return 1;
+        std::stop_source cancelled;
+        cancelled.request_stop();
+        if (!replay_changes(project, state, saved, cancelled.get_token()).all) return 1;
+    }
+#endif
     fs::remove_all(root);
     return 0;
 } catch (const std::exception& e) {

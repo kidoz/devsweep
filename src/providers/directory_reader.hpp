@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -16,9 +17,11 @@
 #include <sys/vnode.h>
 #else
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <linux/stat.h>
+#include <sched.h>
 #include <semaphore>
 #include <sys/sysmacros.h>
 #include <thread>
@@ -55,6 +58,44 @@ struct OpenDirectoryInfo {
 };
 
 #ifdef __linux__
+// Linux pressure stall information reports the share of time that
+// runnable work had to wait for CPU or storage, in percent.
+inline bool pressured(std::string_view line, double threshold) {
+    constexpr std::string_view prefix = "some avg10=";
+    if (!line.starts_with(prefix)) return false;
+    double average{};
+    auto [end, error] = std::from_chars(line.data() + prefix.size(), line.data() + line.size(), average);
+    return error == std::errc{} && end != line.data() + line.size() && *end == ' ' &&
+           average >= threshold;
+}
+
+class WorkerCapacity {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point next{};
+    bool available{};
+
+    static bool busy(const char* path, double threshold) {
+        int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        std::array<char, 96> line;
+        auto bytes = ::read(fd, line.data(), line.size());
+        close(fd);
+        return bytes > 0 && pressured({line.data(), size_t(bytes)}, threshold);
+    }
+
+  public:
+    bool spare() {
+        auto now = Clock::now();
+        if (now >= next) {
+            next = now + std::chrono::seconds(1);
+            cpu_set_t cpus{};
+            available = (sched_getaffinity(0, sizeof(cpus), &cpus) || CPU_COUNT(&cpus) > 1) &&
+                        !busy("/proc/pressure/cpu", 20) && !busy("/proc/pressure/io", 10);
+        }
+        return available;
+    }
+};
+
 // readdir owns its buffer. Copy only a bounded run of regular names and
 // finish every lookup before yielding the descriptor or visiting children.
 class MetadataBatch {
@@ -133,6 +174,7 @@ class MetadataBatch {
 // A batch ends before descending, so one buffer serves the whole walk.
 class DirectoryReader {
 #ifdef __linux__
+    WorkerCapacity capacity;
     std::unique_ptr<MetadataBatch> batch;
 #endif
 #ifdef __APPLE__
@@ -269,7 +311,8 @@ class DirectoryReader {
                 if (file && !split) {
                     if (!regular) started = Clock::now();
                     if (regular++ == sample) {
-                        split = Clock::now() - started >= std::chrono::microseconds(3 * sample);
+                        split = Clock::now() - started >= std::chrono::microseconds(3 * sample) &&
+                                capacity.spare();
                         if (split) {
                             if (!batch) batch = std::make_unique<MetadataBatch>();
                             batch->open(dirfd(dir), stop);
@@ -278,7 +321,10 @@ class DirectoryReader {
                 }
                 if (split) {
                     if (file && batch->append(entry->d_name)) {
-                        if (batch->full()) batch->flush(visit);
+                        if (batch->full()) {
+                            batch->flush(visit);
+                            if (!capacity.spare()) parallel = split = false;
+                        }
                         continue;
                     }
                     batch->flush(visit);

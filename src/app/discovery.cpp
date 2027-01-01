@@ -1,7 +1,10 @@
 #include "discovery.hpp"
+#include "changes.hpp"
 #include "registry.hpp"
 #include "rule_sources.hpp"
+#include "store.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
@@ -29,7 +32,11 @@ struct RuleCache {
         std::optional<PluginIdentity> plugin;
         std::map<std::string, Parameter> parameters;
         bool reporting{};
-        std::map<Input, Detection, std::less<>> results;
+        // Misses need only a null pointer. Copy just the affected bucket
+        // when an incremental walk sees a new input.
+        using Bucket = std::map<Input, std::shared_ptr<const Detection>, std::less<>>;
+        std::array<std::shared_ptr<Bucket>, 32> results{};
+        size_t count{};
     };
     std::vector<std::shared_ptr<const Detector>> detectors;
     size_t hits{}, deferred{};
@@ -78,10 +85,13 @@ class CachedDetector final : public InventoryRules {
         const auto& saved = cache.detectors[slot];
         hit = false;
         // Pure detectors can share identical inputs in this walk too.
-        if (auto it = saved->results.find(key); it != saved->results.end()) {
-            hit = true;
-            ++cache.hits;
-            return it->second;
+        const auto bucket = std::hash<std::string_view>{}(name) % saved->results.size();
+        if (const auto& page = saved->results[bucket]) {
+            if (auto it = page->find(key); it != page->end()) {
+                hit = true;
+                ++cache.hits;
+                return it->second ? *it->second : Detection{};
+            }
         }
         if (!runtime) {
             --cache.deferred;
@@ -92,12 +102,20 @@ class CachedDetector final : public InventoryRules {
             bound = true;
         }
         auto result = runtime->detect(name, here, parent);
-        if (saved->results.size() < limit) {
+        if (saved->count < limit) {
             if (!changed) {
                 changed = std::make_shared<RuleCache::Detector>(*saved);
                 cache.detectors[slot] = changed;
             }
-            changed->results.try_emplace(RuleCache::Input(key), result);
+            auto& page = changed->results[bucket];
+            using Bucket = RuleCache::Detector::Bucket;
+            if (!page)
+                page = std::make_shared<Bucket>();
+            else if (page.use_count() > 1)
+                page = std::make_shared<Bucket>(*page);
+            page->emplace(RuleCache::Input(key),
+                          result.label.empty() ? nullptr : std::make_shared<const Detection>(result));
+            ++changed->count;
         }
         return result;
     }
@@ -342,6 +360,27 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                     ManifestCache manifests;
 #ifdef HAVE_SQLITE
                     if (reusable && cache_limit && s.roots.size() == 1 && sources.empty()) {
+#ifdef __APPLE__
+                        if (!incremental && hint.events) {
+                            s.restart = hint.events->capture(s.summaries.at(root).identity);
+                            if (hint.restart && hint.restart->cursor &&
+                                hint.restart->epoch == s.restart.epoch &&
+                                hint.restart->cursor <= s.restart.cursor) {
+                                RootChanges delta;
+                                try {
+                                    delta = hint.events->replay(root, state_dir(), *hint.restart, stop);
+                                } catch (const std::runtime_error&) {
+                                    // The state directory can disappear after loading the preview.
+                                    delta.all = true;
+                                }
+                                if (!delta.all) {
+                                    branches.restarting = true;
+                                    branches.previous = &hint.restart->leaves;
+                                    branches.changes = std::move(delta.paths);
+                                }
+                            }
+                        }
+#endif
                         manifests.limit = std::min<size_t>(cache_limit, 4096);
                         manifests.previous = hint.manifests;
                         project.manifests = &manifests;

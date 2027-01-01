@@ -379,8 +379,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                             if (e.cached && !c.data->generation) {
                                 c.table->set_model(nullptr);
                                 c.data = e.cached;
-                                c.scan_notes = "Last complete inventory. Sizes may have changed. Review "
-                                               "is disabled until a live scan finishes.";
+                                c.scan_notes = "Cached sizes may be outdated.\n"
+                                               "Review requires a live scan.";
                                 c.refresh();
                             } else if (e.sample)
                                 c.header->set_text(e.message);
@@ -425,7 +425,11 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         launch([this, startup, req = opts.request,
                 dirty = std::move(dirty)](const std::stop_token& token, const EventSink& sink) {
             if (startup) startup->synchronize_startup(token);
-            auto result = services.session.scan_shared(req, token, sink, dirty);
+            const EventJournal* events = nullptr;
+#ifdef __APPLE__
+            if (feed && feed->active()) events = &native_journal;
+#endif
+            auto result = services.session.scan_shared(req, token, sink, dirty, events);
             return [s = std::move(result)](Controller& c) mutable { c.show(std::move(s)); };
         });
     }

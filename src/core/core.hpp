@@ -180,12 +180,19 @@ struct DirectorySummary {
     size_t regular_files{};
     std::uint64_t inode{};
     size_t entries{}, links{}, mounts{};
-    bool measured{}, unsafe{};
+    bool measured{}, unsafe{}, node{};
     Bytes logical{}, allocated{}, fingerprint{}, recorded{};
     std::time_t latest{};
 };
 // Each root already owns the absolute prefix. Store only relative native bytes.
 using DirectoryIndex = std::map<std::string, DirectorySummary, std::less<>>;
+// Only flat, inspect-only Node measurements can cross a process boundary.
+struct RestartIndex {
+    std::string epoch;
+    std::uint64_t cursor{};
+    DirectoryIndex leaves;
+};
+inline constexpr size_t restart_min_entries = 262144;
 // Per-root counts let a desktop refresh reuse findings without a per-file index.
 struct RuleCache;
 struct RootSummary {
@@ -209,6 +216,7 @@ struct Snapshot : Inventory {
     ScanStats stats;
     NodeIndex node_evidence;
     DirectoryHints wide_directories;
+    RestartIndex restart;
     std::map<fs::path, RootSummary> summaries;
     size_t reused_roots{}, reused_directories{};
     std::vector<std::string> indexed_rules;

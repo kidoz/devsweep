@@ -276,6 +276,13 @@ struct Database {
                 "flags INTEGER,ts INTEGER)");
             run("CREATE TABLE IF NOT EXISTS directory_hints(root TEXT,relative TEXT,"
                 "inode TEXT,ts INTEGER,PRIMARY KEY(root,relative))");
+#ifdef __APPLE__
+            run("CREATE TABLE IF NOT EXISTS node_leaves(root TEXT,relative TEXT,inode TEXT,"
+                "entries INTEGER,logical TEXT,allocated TEXT,fingerprint TEXT,latest INTEGER,"
+                "PRIMARY KEY(root,relative))");
+            run("CREATE TABLE IF NOT EXISTS node_checkpoints(root TEXT PRIMARY KEY,"
+                "epoch TEXT,cursor TEXT,ts INTEGER)");
+#endif
             prune();
         } catch (...) {
             sqlite3_close(db);
@@ -288,6 +295,10 @@ struct Database {
     }
     void prune() {
         last_prune = std::chrono::steady_clock::now();
+#ifdef __APPLE__
+        run("DELETE FROM node_checkpoints WHERE ts<strftime('%s','now','-6 hours')");
+        run("DELETE FROM node_leaves WHERE root NOT IN (SELECT root FROM node_checkpoints)");
+#endif
         run("DELETE FROM directory_hints WHERE ts<strftime('%s','now','-30 days')");
         run("DELETE FROM node_cache WHERE ts<strftime('%s','now','-30 days')");
         run("DELETE FROM inventory_cache WHERE scan IN (SELECT id FROM scans WHERE "
@@ -312,6 +323,76 @@ struct LocalStore::SnapshotWriter : Database {
     SnapshotWriter() : Database(true) {}
 };
 namespace {
+// Remove obsolete keys without rewriting the unchanged portion of the index.
+enum class IndexTable : std::uint8_t { Hints, Leaves };
+void remove_missing(Database& db, const std::string& root, IndexTable table,
+                    const std::set<std::string_view>& keep) {
+    auto select = table == IndexTable::Hints ? "SELECT relative FROM directory_hints WHERE root=?"
+                                             : "SELECT relative FROM node_leaves WHERE root=?";
+    sqlite3_stmt* query{};
+    if (sqlite3_prepare_v2(db.db, select, -1, &query, nullptr) != SQLITE_OK)
+        throw std::runtime_error("Cannot query directory index");
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(query, sqlite3_finalize);
+    if (sqlite3_bind_text(query, 1, root.c_str(), -1, SQLITE_STATIC) != SQLITE_OK)
+        throw std::runtime_error("Cannot bind directory index");
+    std::vector<std::string> stale;
+    int rc;
+    while ((rc = sqlite3_step(query)) == SQLITE_ROW) {
+        auto key = reinterpret_cast<const char*>(sqlite3_column_text(query, 0));
+        if (key && !keep.contains(key)) stale.emplace_back(key);
+    }
+    if (rc != SQLITE_DONE) throw std::runtime_error("Cannot read directory index");
+    if (stale.empty()) return;
+    Statement drop(db.db, table == IndexTable::Hints
+                              ? "DELETE FROM directory_hints WHERE root=? AND relative=?"
+                              : "DELETE FROM node_leaves WHERE root=? AND relative=?");
+    for (const auto& path : stale)
+        drop.run({root, path});
+}
+
+#ifdef __APPLE__
+void save_leaves(Database& db, const Snapshot& s, const std::string& root, const DirectoryIndex* index) {
+    std::set<std::string_view> keep;
+    size_t entries = 0;
+    if (index && s.restart.cursor) {
+        for (const auto& [key, leaf] : *index) {
+            if (!leaf.node || leaf.unsafe || leaf.entries != leaf.regular_files ||
+                leaf.recorded != leaf.entries || leaf.entries < 64 || root.size() + key.size() > 1024)
+                continue;
+            entries += leaf.entries;
+            keep.insert(key);
+            if (keep.size() == 4096) break;
+        }
+    }
+    if (entries < restart_min_entries) keep.clear();
+    remove_missing(db, root, IndexTable::Leaves, keep);
+    if (keep.empty()) {
+        db.run("DELETE FROM node_checkpoints WHERE root=?", {root});
+        return;
+    }
+    // Advance the cursor for the entire verified walk, including unchanged leaves.
+    db.run("INSERT OR REPLACE INTO node_checkpoints VALUES(?,?,?,strftime('%s','now'))",
+           {root, s.restart.epoch, std::to_string(s.restart.cursor)});
+    Statement save(
+        db.db,
+        "INSERT INTO node_leaves VALUES(?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(root,relative) DO UPDATE SET inode=excluded.inode,entries=excluded.entries,"
+        "logical=excluded.logical,allocated=excluded.allocated,fingerprint=excluded.fingerprint,"
+        "latest=excluded.latest "
+        "WHERE inode<>excluded.inode OR entries<>excluded.entries OR logical<>excluded.logical OR "
+        "allocated<>excluded.allocated OR fingerprint<>excluded.fingerprint OR latest<>excluded.latest");
+    for (auto key : keep) {
+        const auto& leaf = index->find(key)->second;
+        save.run({root, std::string(key), std::to_string(leaf.inode), std::to_string(leaf.entries),
+                  std::to_string(leaf.logical), std::to_string(leaf.allocated),
+                  std::to_string(leaf.fingerprint), std::to_string(leaf.latest)});
+    }
+    db.run("DELETE FROM node_leaves WHERE rowid IN (SELECT rowid FROM node_leaves ORDER BY rowid DESC "
+           "LIMIT -1 OFFSET 4096)");
+    db.run("DELETE FROM node_checkpoints WHERE root NOT IN (SELECT root FROM node_leaves)");
+}
+#endif
+
 void insert_snapshot(Database& db, const Snapshot& s) {
     db.run("INSERT INTO scans(ts,errors) VALUES(?,?)",
            {std::to_string(s.finished), std::to_string(s.errors)});
@@ -331,11 +412,17 @@ void insert_snapshot(Database& db, const Snapshot& s) {
         // Persist only wide directories during complete walks. Watched
         // refreshes should not rewrite a large index for a single edit.
         if (!s.reused_directories) {
-            db.run("DELETE FROM directory_hints WHERE root=?", {root.root.string()});
             const auto& index = s.summaries.begin()->second.index;
+            std::set<std::string_view> keep;
+#ifdef __APPLE__
+            save_leaves(db, s, root.root.native(), index.get());
+#endif
             if (index) {
-                Statement save(db.db, "INSERT INTO directory_hints VALUES(?,?,?,strftime('%s','now'))");
-                size_t saved = 0;
+                Statement save(
+                    db.db,
+                    "INSERT INTO directory_hints VALUES(?,?,?,strftime('%s','now')) "
+                    "ON CONFLICT(root,relative) DO UPDATE SET inode=excluded.inode,ts=excluded.ts "
+                    "WHERE inode<>excluded.inode OR ts<strftime('%s','now','-1 day')");
 #ifdef __APPLE__
                 // Bulk reads also help file-heavy directories below the
                 // default 1 KiB directory-size cutoff on APFS.
@@ -348,16 +435,21 @@ void insert_snapshot(Database& db, const Snapshot& s) {
                         root.root.native().size() + relative.size() > 1024)
                         continue;
                     save.run({root.root.string(), relative, std::to_string(dir.inode)});
-                    if (++saved == 4096) break;
+                    keep.insert(relative);
+                    if (keep.size() == 4096) break;
                 }
-                if (saved)
-                    db.run("DELETE FROM directory_hints WHERE rowid IN (SELECT rowid FROM "
-                           "directory_hints ORDER BY rowid DESC LIMIT -1 OFFSET 4096)");
             }
+            remove_missing(db, root.root.native(), IndexTable::Hints, keep);
+            if (!keep.empty())
+                db.run("DELETE FROM directory_hints WHERE rowid IN (SELECT rowid FROM "
+                       "directory_hints ORDER BY rowid DESC LIMIT -1 OFFSET 4096)");
         }
         if (!s.node_evidence.empty()) {
             Statement save(db.db,
-                           "INSERT OR REPLACE INTO node_cache VALUES(?,?,?,strftime('%s','now'))");
+                           "INSERT INTO node_cache VALUES(?,?,?,strftime('%s','now')) "
+                           "ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,flags=excluded.flags,"
+                           "ts=excluded.ts WHERE stamp<>excluded.stamp OR flags<>excluded.flags OR "
+                           "ts<strftime('%s','now','-1 day')");
             for (const auto& [path, evidence] : s.node_evidence)
                 save.run({path.string(), evidence.stamp, std::to_string(evidence.flags)});
             db.run("DELETE FROM node_cache WHERE rowid IN (SELECT rowid FROM node_cache "
@@ -543,6 +635,47 @@ std::shared_ptr<const Snapshot> LocalStore::cached_inventory(const ScanRequest& 
                 }
             }
         }
+#ifdef __APPLE__
+        stmt.reset();
+        const char* leaves =
+            "SELECT relative,inode,entries,logical,allocated,fingerprint,latest,epoch,cursor "
+            "FROM node_leaves JOIN node_checkpoints USING(root) WHERE root=? AND "
+            "ts>=strftime('%s','now','-6 hours') LIMIT ?";
+        if (sqlite3_prepare_v2(raw, leaves, -1, &query, nullptr) == SQLITE_OK) {
+            stmt.reset(query);
+            if (!bind(1, root.native()) || sqlite3_bind_int(query, 2, int(limit)) != SQLITE_OK)
+                return result;
+            RestartIndex saved;
+            size_t total = 0;
+            while ((rc = sqlite3_step(query)) == SQLITE_ROW) {
+                if (stop.stop_requested()) return {};
+                auto key = column(0), epoch = column(7);
+                if (key.empty() || key.size() > 1024 || epoch.empty() ||
+                    (!saved.epoch.empty() && saved.epoch != epoch))
+                    return result;
+                auto number = [&](int slot, std::uint64_t& value) {
+                    auto text = column(slot);
+                    auto end = text.data() + text.size();
+                    auto [ptr, error] = std::from_chars(text.data(), end, value);
+                    return error == std::errc{} && ptr == end;
+                };
+                DirectorySummary leaf;
+                std::uint64_t cursor{}, count{};
+                if (!number(1, leaf.inode) || !number(2, count) || count < 64 || count > UINT32_MAX ||
+                    !number(3, leaf.logical) || !number(4, leaf.allocated) ||
+                    !number(5, leaf.fingerprint) || !number(8, cursor) || !cursor)
+                    return result;
+                leaf.measured = leaf.node = true;
+                leaf.entries = leaf.recorded = leaf.regular_files = count;
+                leaf.latest = sqlite3_column_int64(query, 6);
+                saved.leaves.emplace(std::move(key), leaf);
+                saved.epoch = std::move(epoch);
+                saved.cursor = cursor;
+                total += count;
+            }
+            if (rc == SQLITE_DONE && total >= restart_min_entries) result->restart = std::move(saved);
+        }
+#endif
         return result;
     } catch (const std::exception&) {
         // A missing, old, busy or inaccessible cache never blocks live discovery.

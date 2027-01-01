@@ -260,7 +260,10 @@ std::string report(const RuleReport& result) {
     for (const auto& check : result.checks) {
         auto row = item(entries);
         put(row, "path", check.file.string());
-        if (check.error.empty()) number(row, "api_version", check.api_version());
+        if (check.error.empty()) {
+            number(row, "api_version", check.api_version());
+            flag(row, "incremental", check.incremental);
+        }
         if (check.plugin) {
             identity(row, *check.plugin);
             if (check.tested) flag(row, "test_passed", true);

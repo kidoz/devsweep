@@ -24,6 +24,16 @@ struct RootChanges {
         }
     }
 };
+#ifdef __APPLE__
+RestartIndex checkpoint(const DirectoryId&);
+RootChanges replay_changes(const fs::path&, const fs::path& state, const RestartIndex&,
+                           const std::stop_token&);
+struct EventJournal {
+    decltype(&checkpoint) capture;
+    decltype(&replay_changes) replay;
+};
+inline constexpr EventJournal native_journal{checkpoint, replay_changes};
+#endif
 class ChangeSource {
   public:
     virtual ~ChangeSource() = default;

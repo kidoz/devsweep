@@ -31,13 +31,15 @@ endif
 test('native changes', executable('changes-test', 'changes.cpp', dependencies : space_app_dep))
 
 cache_flags = []
+cache_deps = [space_app_dep]
 if sqlite.found()
   cache_flags += ['-DTEST_SQLITE']
+  cache_deps += [sqlite]
 endif
 if lua.found()
   cache_flags += ['-DTEST_LUA']
 endif
-test('scan cache', executable('scan-cache-test', 'scan_cache.cpp', dependencies : space_app_dep,
+test('scan cache', executable('scan-cache-test', 'scan_cache.cpp', dependencies : cache_deps,
                               cpp_args : cache_flags))
 benchmark('scan performance', executable('scan-benchmark', 'scan_benchmark.cpp',
           dependencies : [space_app_dep, providers_dep], cpp_args : cache_flags, build_by_default : false),

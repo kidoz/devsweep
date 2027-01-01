@@ -41,7 +41,8 @@ Snapshot Session::scan(ScanRequest req, const std::stop_token& stop, const Event
 }
 
 std::shared_ptr<const Snapshot> Session::scan_shared(ScanRequest req, const std::stop_token& stop,
-                                                     const EventSink& sink, std::set<fs::path> dirty) {
+                                                     const EventSink& sink, std::set<fs::path> dirty,
+                                                     const EventJournal* events) {
     authoritative.reset();
     RefreshHint hint;
     // A cancelled or failed attempt consumes a generation and invalidates reuse.
@@ -49,6 +50,7 @@ std::shared_ptr<const Snapshot> Session::scan_shared(ScanRequest req, const std:
         request.settings == req.settings && request.limits == req.limits && request.rules == req.rules &&
         request.plugin_options == req.plugin_options && !current->summaries.empty())
         hint = {current.get(), std::move(dirty)};
+    hint.events = events;
     auto started = Clock::now();
     std::shared_ptr<const Snapshot> preview;
     if (!generation && req.limits.cache_dirs && !stop.stop_requested()) {
@@ -56,6 +58,7 @@ std::shared_ptr<const Snapshot> Session::scan_shared(ScanRequest req, const std:
         if (preview) {
             hint.manifests = &preview->node_evidence;
             hint.wide = &preview->wide_directories;
+            hint.restart = &preview->restart;
             if (sink) sink({0, "Cached inventory", 0, {}, preview});
         }
     }

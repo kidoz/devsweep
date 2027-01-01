@@ -13,11 +13,14 @@ class VolumeSampler {
     virtual Volume volume(const fs::path&) = 0;
 };
 
+struct EventJournal;
 struct RefreshHint {
     const Snapshot* previous{};
     std::set<fs::path> dirty;
     const NodeIndex* manifests{};
     const DirectoryHints* wide{};
+    const RestartIndex* restart{};
+    const EventJournal* events{};
 };
 class InventoryService {
   public:

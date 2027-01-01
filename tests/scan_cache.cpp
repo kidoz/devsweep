@@ -1,4 +1,8 @@
 #include "application.hpp"
+#include "changes.hpp"
+#ifdef TEST_SQLITE
+#include <sqlite3.h>
+#endif
 #include <fstream>
 #include <iostream>
 #include <source_location>
@@ -55,6 +59,25 @@ int main() try {
     require(!session.snapshot().generation);
     require(cached->wide_directories.size() == 2 &&
             cached->wide_directories.contains("app/node_modules/lib"));
+    // Fail the write transaction if a second complete walk rewrites identical keys.
+    {
+        sqlite3* db{};
+        require(sqlite3_open((fixture.home / ".devsweep/history.db").c_str(), &db) == SQLITE_OK);
+        auto sql = [&](const std::string& command) {
+            require(sqlite3_exec(db, command.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        };
+        for (auto table : {"directory_hints", "node_cache"})
+            for (auto op : {"INSERT", "UPDATE", "DELETE"})
+                sql(std::string("CREATE TRIGGER audit_") + table + op + " AFTER " + op + " ON " + table +
+                    " BEGIN SELECT RAISE(ABORT,'unchanged key'); END");
+        Application repeat;
+        auto same = repeat.session().scan_shared(req);
+        require(!same->errors && !same->providers.contains("History"));
+        for (auto table : {"directory_hints", "node_cache"})
+            for (auto op : {"INSERT", "UPDATE", "DELETE"})
+                sql(std::string("DROP TRIGGER audit_") + table + op);
+        require(sqlite3_close(db) == SQLITE_OK);
+    }
     auto different = req;
     different.limits.cache_dirs = 2;
     require(!history.cached_inventory(different, {}));
@@ -72,15 +95,86 @@ int main() try {
 #else
     require(!cached);
 #endif
+#if defined(TEST_SQLITE) && defined(__APPLE__)
+    {
+        // Model a large dirty leaf without creating a quarter million files.
+        auto project = fixture.home / "restart";
+        auto modules = project / "node_modules";
+        fs::create_directories(modules / "dirty");
+        fs::create_directory(modules / "clean");
+        std::ofstream(project / "package.json") << "{}";
+        for (int i = 0; i < 64; ++i)
+            std::ofstream(modules / "clean" / std::to_string(i)) << "data";
+        auto startup = req;
+        startup.roots = {project};
+        Application seed;
+        auto original = seed.session().scan(startup);
+        auto& summary = original.summaries.at(project);
+        auto index = std::make_shared<DirectoryIndex>(*summary.index);
+        auto& dirty = index->at("node_modules/dirty");
+        dirty.entries = dirty.recorded = dirty.regular_files = restart_min_entries;
+        summary.index = index;
+        original.restart = {"same", 123, {}};
+        history.record_snapshot(original);
+        std::ofstream(modules / "dirty/new") << "offline edit";
+        EventJournal events{[](const DirectoryId&) { return RestartIndex{"same", 456, {}}; },
+                            [](const fs::path& path, const fs::path&, const RestartIndex& saved,
+                               const std::stop_token&) {
+                                require(saved.cursor == 123 && saved.leaves.size() == 2);
+                                return RootChanges{false, {path / "node_modules/dirty/new"}};
+                            }};
+        Application reopened;
+        auto resumed = reopened.session().scan_shared(startup, {}, {}, {}, &events);
+        require(!resumed->errors && resumed->stats.reused_entries == 64);
+        auto full = reopened.session().scan_shared(startup, {}, {}, {}, &events);
+        require(!full->stats.reused_entries && full->entries == resumed->entries);
+        require(resumed->rows.size() == 1 && !resumed->rows.front().action &&
+                resumed->rows.front().fingerprint == full->rows.at(0).fingerprint &&
+                resumed->rows.front().logical == full->rows.at(0).logical);
+        history.record_snapshot(original);
+        events.capture = [](const DirectoryId&) { return RestartIndex{"other", 456, {}}; };
+        Application changed;
+        require(!changed.session().scan_shared(startup, {}, {}, {}, &events)->stats.reused_entries);
+    }
+#endif
     fs::remove(root / "site/package.json");
     // A replacement at the same relative path must not inherit a read hint.
     fs::rename(root / "app-ext/node_modules/lib", fixture.home / "removed");
     fs::create_directory(root / "app-ext/node_modules/lib");
     std::ofstream(root / "app/node_modules/lib/data") << "changed while closed";
     std::ofstream(root / "app-ext/package.json") << R"({"workspaces":[]})";
-    auto fresh = session.scan_shared(req);
+    // Cancel at the moment the historical preview is displayed. The preview
+    // must not become the session inventory or authorize a cleanup.
+#ifdef TEST_SQLITE
+    {
+        Application interrupted;
+        auto& pending = interrupted.session();
+        std::stop_source cancel;
+        std::shared_ptr<const Snapshot> shown;
+        auto result = pending.scan_shared(req, cancel.get_token(), [&](const Event& e) {
+            if (e.cached) {
+                shown = e.cached;
+                cancel.request_stop();
+            }
+        });
+        require(shown && shown->rows.size() == 3 && !shown->generation);
+        require(result->interrupted && !pending.snapshot().generation);
+        bool rejected = false;
+        try {
+            pending.preview(shown->generation, std::span(&shown->rows.front().id, 1), {});
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        require(rejected);
+    }
+#endif
+    std::shared_ptr<const Snapshot> preview;
+    auto fresh = session.scan_shared(req, {}, [&](const Event& e) {
+        if (e.cached) preview = e.cached;
+    });
     require(!fresh->errors && fresh->rows.size() == 2 && !fresh->reused_directories);
 #ifdef TEST_SQLITE
+    require(preview && preview->rows.size() == 3 && !preview->generation && fresh->generation);
     require(fresh->stats.directory_hints == 1 && !fresh->stats.reused_entries);
     require(fresh->stats.manifest_hits == 1 && cached->node_evidence.size() == 3);
 #endif
@@ -171,6 +265,10 @@ int main() try {
     fs::remove(root / "app/marker");
     compare(root / "app/marker", true);
     require(session.snapshot().plugins.at("site").calls > 0);
+    // A changed persistent option must also invalidate unchanged siblings.
+    req.settings.saved_plugins["site"] = {rule, {{"score", 87}}};
+    compare(file, false);
+    require(session.snapshot().plugins.at("site").totals.matches == 1);
     req.plugin_options["site"]["score"] = "99";
     compare(file, false);
     std::ofstream(rule, std::ios::app) << "\n-- source revision";

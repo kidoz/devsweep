@@ -4,6 +4,9 @@
 #include <sys/stat.h>
 #ifdef __APPLE__
 #include <CoreServices/CoreServices.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 #else
 #include <array>
 #include <cerrno>
@@ -115,6 +118,130 @@ ChangeFeed::ChangeFeed(std::vector<fs::path> roots)
       }) {
 }
 #ifdef __APPLE__
+// Limit host event IDs to one boot and a single local APFS journal.
+RestartIndex checkpoint(const DirectoryId& root) {
+    struct statfs volume{};
+    char boot[64]{};
+    size_t size = sizeof(boot);
+    if (statfs(root.root.c_str(), &volume) || !(volume.f_flags & MNT_LOCAL) ||
+        std::string_view(volume.f_fstypename) != "apfs" ||
+        sysctlbyname("kern.bootsessionuuid", boot, &size, nullptr, 0))
+        return {};
+    auto uuid = FSEventsCopyUUIDForDevice(dev_t(root.volume));
+    if (!uuid) return {};
+    auto text = CFUUIDCreateString(nullptr, uuid);
+    CFRelease(uuid);
+    if (!text) return {};
+    char journal[64]{};
+    bool valid = CFStringGetCString(text, journal, sizeof(journal), kCFStringEncodingASCII);
+    CFRelease(text);
+    if (!valid) return {};
+    return {std::string(boot) + "/" + journal + "/" + std::to_string(root.volume) + "/" +
+                std::to_string(root.inode),
+            FSEventsGetCurrentEventId(),
+            {}};
+}
+
+RootChanges replay_changes(const fs::path& root, const fs::path& state, const RestartIndex& saved,
+                           const std::stop_token& stop) {
+    RootChanges fallback{true, {}};
+    struct stat project{}, home{};
+    if (!saved.cursor || saved.leaves.empty() || stop.stop_requested() || within(state, root) ||
+        within(root, state) || stat(root.c_str(), &project) || lstat(state.c_str(), &home) ||
+        !S_ISDIR(home.st_mode) || home.st_uid != geteuid() || (home.st_mode & 0077U) ||
+        project.st_dev != home.st_dev)
+        return fallback;
+    struct Replay {
+        fs::path root, state, marker;
+        std::mutex guard;
+        std::condition_variable_any ready;
+        RootChanges delta;
+        bool history{}, barrier{};
+    } replay;
+    replay.root = root;
+    replay.state = state;
+    auto paths = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks);
+    if (!paths) return fallback;
+    for (const auto* path : {&root, &state}) {
+        auto name = CFStringCreateWithFileSystemRepresentation(nullptr, path->c_str());
+        if (!name) {
+            CFRelease(paths);
+            return fallback;
+        }
+        CFArrayAppendValue(paths, name);
+        CFRelease(name);
+    }
+    auto receive = [](ConstFSEventStreamRef, void* context, size_t count, void* names,
+                      const FSEventStreamEventFlags* flags, const FSEventStreamEventId*) {
+        auto& r = *static_cast<Replay*>(context);
+        std::lock_guard lock(r.guard);
+        try {
+            for (size_t i = 0; i < count; ++i) {
+                constexpr unsigned lost = unsigned(kFSEventStreamEventFlagMustScanSubDirs) |
+                                          unsigned(kFSEventStreamEventFlagRootChanged) |
+                                          unsigned(kFSEventStreamEventFlagUserDropped) |
+                                          unsigned(kFSEventStreamEventFlagKernelDropped) |
+                                          unsigned(kFSEventStreamEventFlagEventIdsWrapped) |
+                                          unsigned(kFSEventStreamEventFlagMount) |
+                                          unsigned(kFSEventStreamEventFlagUnmount);
+                if (flags[i] & lost) r.delta.add(nullptr);
+                if (flags[i] & kFSEventStreamEventFlagHistoryDone) {
+                    r.history = true;
+                    continue;
+                }
+                fs::path path(static_cast<char**>(names)[i]);
+                if (path == r.marker && r.history)
+                    r.barrier = true;
+                else if (within(path, r.root))
+                    r.delta.add(&path);
+                else if (!within(path, r.state))
+                    r.delta.add(nullptr);
+            }
+        } catch (...) {
+            r.delta.add(nullptr);
+        }
+        r.ready.notify_all();
+    };
+    FSEventStreamContext context{0, &replay, nullptr, nullptr, nullptr};
+    auto stream = FSEventStreamCreate(nullptr, receive, &context, paths, saved.cursor, 0.001,
+                                      unsigned(kFSEventStreamCreateFlagFileEvents) |
+                                          unsigned(kFSEventStreamCreateFlagWatchRoot) |
+                                          unsigned(kFSEventStreamCreateFlagNoDefer));
+    CFRelease(paths);
+    if (!stream) return fallback;
+    auto queue = dispatch_queue_create("devsweep.replay", DISPATCH_QUEUE_SERIAL);
+    FSEventStreamSetDispatchQueue(stream, queue);
+    auto marker = (state / ".replay-XXXXXX").string();
+    if (FSEventStreamStart(stream)) {
+        {
+            std::unique_lock lock(replay.guard);
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+            auto wait = [&](bool& done) {
+                replay.ready.wait_until(lock, stop, deadline, [&] { return done || replay.delta.all; });
+            };
+            wait(replay.history);
+            // HistoryDone alone can precede a recent edit still buffered in
+            // the live stream. Require an event created after that boundary.
+            if (replay.history && !stop.stop_requested() && !replay.delta.all) {
+                int fd = mkstemp(marker.data());
+                if (fd >= 0) {
+                    close(fd);
+                    replay.marker = marker;
+                    wait(replay.barrier);
+                    unlink(marker.c_str());
+                }
+            }
+        }
+        FSEventStreamStop(stream);
+    }
+    FSEventStreamInvalidate(stream);
+    dispatch_sync_f(queue, nullptr, [](void*) {});
+    FSEventStreamRelease(stream);
+    dispatch_release(queue);
+    if (stop.stop_requested() || !replay.barrier) return fallback;
+    return std::move(replay.delta);
+}
+
 void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token& stop) {
     auto paths = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks);
     if (!paths) return;

@@ -12,6 +12,7 @@ struct BranchRefresh {
     std::set<fs::path> reused;
     size_t hits{}, reused_entries{}, hint_hits{};
     const DirectoryHints* wide{};
+    bool restarting{};
 };
 struct ManifestCache {
     const NodeIndex* previous{};

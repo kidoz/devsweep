@@ -117,6 +117,7 @@ class RuleSets(Fixture):
             result = self.validate(self.script, other, status=1)
             self.assertEqual(result["api_version"], 2)
             self.assertEqual(result["rules"][0]["api_version"], 1)
+            self.assertFalse(result["rules"][0]["incremental"])
             self.assertEqual(result["type"], "rules")
             self.assertFalse(result["valid"])
             good, bad = result["rules"]
@@ -328,7 +329,9 @@ class Plugins(Fixture):
         header, body = sample.read_text().split("\n", 1)
         prefix = "-- devsweep-package "
         data = json.loads(header.removeprefix(prefix))
-        data.update(id=key, requires=list(requires))
+        # Synthetic dependency graphs use 1.0.0 even when the example is upgraded.
+        body = body.replace(f'version = "{data["version"]}"', 'version = "1.0.0"')
+        data.update(id=key, version="1.0.0", requires=list(requires))
         file = self.home / (key + ".lua")
         file.write_text(
             prefix
@@ -658,6 +661,30 @@ class Plugins(Fixture):
                 for row in scan["resources"]
             )
         )
+
+    def test_incremental_packages(self):
+        library = self.example.parents[1] / "packages"
+        scripts = sorted(library.glob("*.lua"))
+        starter = self.home / "starter.lua"
+        self.manage("init", "starter", starter)
+        checks = self.manage("validate", *scripts, starter)["rules"]
+        self.assertEqual(len(checks), 8)
+        self.assertTrue(all(c["valid"] and c["incremental"] for c in checks))
+        self.assertIn("Incremental", self.validate(*scripts, plain=True))
+
+        # Repeated inputs with and without a parent marker must stay distinct.
+        for i in range(12):
+            project = self.root / str(i)
+            (project / "public").mkdir(parents=True)
+            (project / "public/index.html").touch()
+            if i % 2:
+                (project / "site.toml").touch()
+        for script in scripts:
+            self.manage("install", script)
+        result = self.invoke("--user-rules", "--profile-plugins", rules=False)
+        self.assertEqual(len(result["resources"]), 7)
+        self.assertEqual(result["plugin_reports"][0]["matches"], 7)
+        self.assertTrue(all(p["calls"] < 24 for p in result["plugin_profiles"]))
 
     def test_metadata_and_self_test(self):
         report = self.manage("validate", self.example)

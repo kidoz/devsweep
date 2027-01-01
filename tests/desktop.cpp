@@ -40,7 +40,7 @@ template <class T> T* find(nk::Widget* widget, std::string_view label = {}) {
             if (match->label() == label) return match;
         } else if constexpr (std::is_same_v<T, nk::Label>) {
             if (match->text().starts_with(label)) return match;
-        } else if constexpr (std::is_same_v<T, nk::TextArea>) {
+        } else if constexpr (std::is_same_v<T, nk::TextArea> || std::is_same_v<T, nk::TextField>) {
             if (label.empty() || match->ensure_accessible().name() == label) return match;
         } else
             return match;
@@ -149,21 +149,35 @@ return {api_version=2,id="demo",name="Demo",version=")"
             auto* workers = find<nk::TextField>(dialog);
             auto* apply = find<nk::Button>(dialog, "Apply");
             auto* background = find<nk::CheckBox>(dialog, "Use background priority");
-            require(workers && apply && background);
+            auto* adaptive = find<nk::CheckBox>(dialog, "Slow down under high system load");
+            auto* rate = find<nk::TextField>(dialog, "Entries per second (0–1000000, 0 unlimited)");
+            auto* heap = find<nk::TextField>(dialog, "Lua heap per rule in KiB (64–1024)");
+            auto* cache = find<nk::TextField>(dialog, "Cached directories (0–65536, 0 off)");
+            require(workers && apply && background && adaptive && rate && heap && cache);
             require(find<nk::Label>(dialog, "Last scan") && find<nk::Label>(dialog, "Process peak") &&
                     find<nk::Label>(dialog, "Reused "));
             if (stage == -2) {
                 require(!background->is_checked());
                 background->set_checked(true);
-                workers->set_text("0");
-                require(!apply->is_sensitive());
-                workers->set_text("1");
-                require(apply->is_sensitive());
+                adaptive->set_checked(true);
+                struct LimitCase {
+                    nk::TextField* field;
+                    const char *invalid, *valid;
+                };
+                for (auto [field, invalid, valid] :
+                     {LimitCase{workers, "0", "1"}, LimitCase{rate, "1000001", "20000"},
+                      LimitCase{heap, "63", "256"}, LimitCase{cache, "65537", "128"}}) {
+                    field->set_text(invalid);
+                    require(!apply->is_sensitive());
+                    field->set_text(valid);
+                    require(apply->is_sensitive());
+                }
                 require(bool(window.inspector().capture_debug_screenshot()));
                 previous = session.snapshot().generation;
                 dialog->close(nk::DialogResponse::Accept);
             } else {
-                require(background->is_checked());
+                require(background->is_checked() && adaptive->is_checked());
+                require(rate->text() == "20000" && heap->text() == "256" && cache->text() == "128");
                 require(workers->text() == "1" && session.snapshot().generation > previous);
                 dialog->close(nk::DialogResponse::Cancel);
             }

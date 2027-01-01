@@ -3,6 +3,7 @@
 #include <memory>
 
 namespace devsweep {
+struct EventJournal;
 class InventoryService;
 class CleanupService;
 class MonitoringService;
@@ -37,7 +38,8 @@ class Session {
     Session& operator=(const Session&) = delete;
     const Snapshot& snapshot() const { return *current; }
     std::shared_ptr<const Snapshot> scan_shared(ScanRequest, const std::stop_token& = {},
-                                                const EventSink& = {}, std::set<fs::path> dirty = {});
+                                                const EventSink& = {}, std::set<fs::path> dirty = {},
+                                                const EventJournal* events = nullptr);
     Snapshot scan(ScanRequest, const std::stop_token& = {}, const EventSink& = {});
     Plan preview(SnapshotId, std::span<const ResourceId>, const Policy&, const std::stop_token& = {});
     Receipt apply(PlanId, Confirmation, const std::stop_token& = {}, const EventSink& = {});

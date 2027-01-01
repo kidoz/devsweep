@@ -27,6 +27,10 @@ template <class F> void reject(F attempt) {
 // Exercise both halves even on hosts where cached stats stay below the
 // scheduling threshold. A failed lookup must still reach serial fallback.
 void exercise_metadata() {
+    require(pressured("some avg10=20.00 avg60=4.00", 20));
+    require(!pressured("some avg10=9.99 avg60=4.00", 10));
+    require(!pressured("full avg10=21.00 avg60=4.00", 20));
+    require(!pressured("some avg10=bad", 10));
     MetadataBatch batch;
     std::stop_source cancel;
     batch.open(AT_FDCWD, cancel.get_token());
