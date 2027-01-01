@@ -37,7 +37,8 @@ struct VirtualFiles final : Filesystem {
         return {7, path, GiB, 100 * GiB, 50 * GiB};
     }
     Inventory scan(const fs::path&, const std::stop_token&, const Progress&,
-                   const std::set<fs::path>& excluded) const override {
+                   const std::set<fs::path>& excluded, InventoryRules* rules) const override {
+        if (rules) require(rules->detect("dir", {}, {}) == "Fake");
         if (unavailable) throw std::runtime_error("No access");
         Inventory result;
         result.entries = excluded.contains(cache) ? 1 : 0;
@@ -55,7 +56,8 @@ struct VirtualFiles final : Filesystem {
     std::string socket_identity(const fs::path&) const override {
         throw std::logic_error("Unexpected Docker query");
     }
-    std::string read_regular(const fs::path&, size_t) const override {
+    std::string read_regular(const fs::path& path, size_t limit) const override {
+        if (path == "/virtual/rules" && limit == 65536) return "fixture";
         throw std::logic_error("Unexpected file read");
     }
     void check_cargo_locks(const fs::path&) const override {
@@ -93,6 +95,32 @@ struct VirtualRunner final : ProcessRunner {
     }
 };
 
+struct FakeRules final : InventoryRules {
+    std::string detect(std::string_view, RuleMarkers, RuleMarkers) override { return "Fake"; }
+};
+void exercise_rules() {
+    VirtualFiles files;
+    VirtualRunner runner;
+    ProviderRegistry registry(files, runner);
+    int calls{};
+    LocalInventory inventory(registry, [&](std::string_view source, const std::stop_token& token) {
+        require(source == "fixture" && !token.stop_requested());
+        ++calls;
+        return std::make_unique<FakeRules>();
+    });
+    ScanRequest req;
+    req.roots = {"/virtual/project"};
+    req.rules = "/virtual/rules";
+    auto snap = inventory.discover(req, 1, {}, {});
+    require(calls == 1 && snap.errors == 0 && runner.calls == 0);
+    if (auto create = lua_rules()) {
+        std::stop_source stop;
+        auto rules =
+            create("return {markers={}, detect=function() return 'Site' end}", stop.get_token());
+        stop.request_stop();
+        reject([&] { rules->detect("dir", {}, {}); });
+    }
+}
 void exercise_providers() {
     VirtualFiles files;
     VirtualRunner runner;
@@ -134,6 +162,7 @@ void exercise_providers() {
 }
 } // namespace
 int main() try {
+    exercise_rules();
     exercise_providers();
     std::cout << "In-memory registry, isolation, scope, cancellation and timeout checks passed\n";
     return 0;

@@ -44,10 +44,14 @@ def stage(targets, binary_dir, library_dir, docs):
         )
     )
     copy_readme(docs)
+    lua_header = (wrap_dir("lua") / "src/lua.h").read_text()
+    start = lua_header.index("* Copyright (C)")
+    end = lua_header.index("********", start)
     notices = [
         "NodalKit\n" + (wrap_dir("nodalkit") / "LICENSE").read_text(),
         "json-c\n" + (wrap_dir("json-c") / "COPYING").read_text(),
         "SQLite is in the public domain.\n",
+        "Lua\n" + lua_header[start:end],
     ]
     (docs / "copyright").write_text("\n".join(notices))
     return cli, desktop, library
@@ -184,8 +188,9 @@ def main():
         "nodalkit",
         "sqlite3",
         "json-c",
+        "lua",
     }.issubset(p["name"] for p in project["subprojects"]):
-        parser.error("Use a full DevSweep build with the three wrapped dependencies")
+        parser.error("Use a full DevSweep build with the four wrapped dependencies")
     targets = {
         t["name"]: Path(t["filename"][0])
         for t in json.loads((info / "intro-targets.json").read_text())

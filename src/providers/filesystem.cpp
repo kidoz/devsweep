@@ -27,8 +27,9 @@ Volume NativeFilesystem::sample(const fs::path& path, const Settings& settings) 
     return devsweep::sample(path, settings);
 }
 Inventory NativeFilesystem::scan(const fs::path& root, const std::stop_token& stop,
-                                 const Progress& progress, const std::set<fs::path>& excluded) const {
-    return devsweep::scan(root, stop, progress, excluded);
+                                 const Progress& progress, const std::set<fs::path>& excluded,
+                                 InventoryRules* rules) const {
+    return devsweep::scan(root, stop, progress, excluded, rules);
 }
 Finding NativeFilesystem::measure(const fs::path& path, const std::stop_token& stop,
                                   const Progress& progress, bool go_build) const {

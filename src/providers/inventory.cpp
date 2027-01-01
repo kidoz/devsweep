@@ -45,6 +45,7 @@ bool project_marker(std::string_view name) {
 }
 
 struct Markers {
+    RuleMarkers custom;
     bool python{}, bytecode{}, environment{}, scripts{}, library{};
     bool gradle{}, gradle_output{}, maven{}, maven_output{}, composer{}, autoload{}, packages{};
     bool cargo = false, node = false, dotnet = false;
@@ -229,6 +230,7 @@ struct Walker {
     Progress progress;
     const std::set<fs::path>& excluded;
     bool force, go_build;
+    InventoryRules* rules;
 
     // go clean -cache preserves e.g. README and the trim timestamp.
     bool in_scope(std::string_view name, bool root_level) const {
@@ -243,7 +245,8 @@ struct Walker {
             result.issues.push_back("Cannot fully inspect " + display(path.string()));
     }
     void walk(DIR* dir, const fs::path& path, const Markers& parent, const fs::path& cargo,
-              Finding* active, bool included = true) {
+              Finding* active, bool included = true, Finding* candidate = nullptr) {
+        const auto first_row = result.rows.size();
         auto before = result.errors, skipped = result.links_skipped;
         int fd = dirfd(dir);
         struct stat here{};
@@ -286,14 +289,18 @@ struct Walker {
                 }
                 children.emplace_back(name);
                 if (!active) markers.directory(name);
+                if (rules && !active && !candidate) markers.custom.directories |= rules->marker(name);
                 record(row, st, name, included && in_scope(name, !active));
+                if (candidate) record(*candidate, st, name);
             } else if (S_ISREG(st.st_mode)) {
                 if (!active) markers.file(name);
+                if (rules && !active && !candidate) markers.custom.files |= rules->marker(name);
                 if (force && (project_marker(name) || name == "Cargo.toml" || name == "CMakeLists.txt" ||
                               name == "meson.build" || name.ends_with(".csproj") ||
                               name.ends_with(".fsproj") || name.ends_with(".vbproj")))
                     row.unsafe = true;
                 record(row, st, name, included && in_scope(name, !active));
+                if (candidate) record(*candidate, st, name);
             } else
                 row.unsafe = true;
         }
@@ -301,12 +308,31 @@ struct Walker {
         if (!active) {
             if (markers.cargo) result.manifests.push_back(path);
             local.kind = force ? "Measured" : markers.classify(path, parent, !cargo.empty());
+            if (rules && !candidate && local.kind.empty() && path != root.root) {
+                try {
+                    auto label = rules->detect(path.filename().native(), markers.custom, parent.custom);
+                    if (!label.empty()) {
+                        local.custom = true;
+                        local.kind = "Lua: " + label;
+                        local.owners = {path.parent_path()};
+                        local.evidence = "Custom inventory rule • " + local.kind;
+                        local.consequence = "Inspect manually. No cleanup action.";
+                        candidate = &local;
+                    }
+                } catch (const std::runtime_error& e) {
+                    rules = nullptr;
+                    ++result.errors;
+                    result.issues.emplace_back(e.what());
+                }
+            }
             if (!local.kind.empty()) {
                 local.path = path;
                 local.id = DirectoryId{root.root, path.lexically_relative(root.root), root.volume,
                                        here.st_ino, root.root_inode};
-                if (!force) describe(local, markers, parent, cargo);
-                active = &local;
+                if (candidate != &local) {
+                    if (!force) describe(local, markers, parent, cargo);
+                    active = &local;
+                }
             }
         }
         fs::path next;
@@ -332,14 +358,17 @@ struct Walker {
                     error(path / child);
                 else {
                     walk(sub.get(), path / child, markers, next, active,
-                         included && in_scope(child, path == root.root));
+                         included && in_scope(child, path == root.root), active ? nullptr : candidate);
                     ancestors.erase(st.st_ino);
                 }
             } catch (const std::system_error&) {
                 error(path / child);
             }
         }
-        if (active == &local) {
+        // Keep looking for native matches and Cargo manifests inside a proposed
+        // rule match. Any nested native finding takes precedence over that proposal.
+        if (candidate) candidate->unsafe |= row.unsafe;
+        if (active == &local || (candidate == &local && first_row == result.rows.size())) {
             local.partial = result.errors != before;
             for (auto& [inode, link] : local.links)
                 if (link.count == link.total) local.recovery += link.blocks;
@@ -351,7 +380,8 @@ struct Walker {
     }
 };
 Inventory collect(const fs::path& root, const std::stop_token& stop, Progress progress,
-                  const std::set<fs::path>& excluded, bool force, bool go_build = false) {
+                  const std::set<fs::path>& excluded, bool force, bool go_build = false,
+                  InventoryRules* rules = nullptr) {
     auto resolved = fs::canonical(root);
     auto dir = open_directory(AT_FDCWD, resolved.c_str());
     auto id = identify(resolved, resolved);
@@ -360,7 +390,7 @@ Inventory collect(const fs::path& root, const std::stop_token& stop, Progress pr
     if (fd < 0 || fstat(fd, &opened) || opened.st_ino != id.inode ||
         VolumeId(opened.st_dev) != id.volume)
         throw std::runtime_error("Root changed during scan");
-    Walker walker{{}, id, {id.inode}, stop, std::move(progress), excluded, force, go_build};
+    Walker walker{{}, id, {id.inode}, stop, std::move(progress), excluded, force, go_build, rules};
     walker.walk(dir.get(), resolved, {}, {}, nullptr);
     return std::move(walker.result);
 }
@@ -378,8 +408,8 @@ Volume sample(const fs::path& path, const Settings& settings) {
     return {id, path, space.available, space.capacity, settings.target(id)};
 }
 Inventory scan(const fs::path& root, const std::stop_token& stop, Progress progress,
-               const std::set<fs::path>& excluded) {
-    return collect(root, stop, std::move(progress), excluded, false);
+               const std::set<fs::path>& excluded, InventoryRules* rules) {
+    return collect(root, stop, std::move(progress), excluded, false, false, rules);
 }
 Finding measure(const fs::path& path, const std::stop_token& stop, Progress progress, bool go_build) {
     auto result = collect(path, stop, std::move(progress), {}, true, go_build);

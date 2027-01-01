@@ -233,7 +233,10 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         for (auto& [name, msg] : data.providers) {
             notes.append(name).append("  ").append(msg).push_back('\n');
             if (msg != "Available" && msg != "No populated cache")
-                errors.insert(name == "Docker" ? 2 : name == "Cargo" ? 0 : name == "Temporary" ? 3 : 1);
+                errors.insert(name == "Docker"                     ? 2
+                              : (name == "Cargo" || name == "Lua") ? 0
+                              : name == "Temporary"                ? 3
+                                                                   : 1);
         }
         int i = 0;
         for (auto label : {"Projects", "Package caches", "Docker", "Temporary files", "Protected"}) {

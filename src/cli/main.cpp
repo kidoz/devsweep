@@ -169,7 +169,8 @@ int main(int argc, char** argv) {
         else if (!log)
             std::cerr << display(e.what())
                       << "\nUsage: devsweep scan|monitor|preview|clean ROOT... [--select PATH_OR_ID] "
-                         "[--caches] [--docker] [--temp] [--trust-cargo] [--days N] [--pin PATH] "
+                         "[--rules FILE] [--caches] [--docker] [--temp] [--trust-cargo] [--days N] "
+                         "[--pin PATH] "
                          "[--unpin PATH] "
                          "[--target-gib N] [--monitor-seconds N] [--progress] [--timeout-ms N] [--json] "
                          "[--log-json]\n       "

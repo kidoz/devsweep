@@ -70,6 +70,11 @@ esac
     Options opts;
     opts.request.roots = {root / "project"};
     opts.request.caches = true;
+#ifdef TEST_LUA
+    opts.request.rules = root / "rules.lua";
+    std::ofstream(*opts.request.rules)
+        << R"(return {markers={},detect=function(d) if d.name=="generated" then return "Site" end end})";
+#endif
     Application application;
     auto& session = application.session();
     std::ostringstream logs;
@@ -166,6 +171,7 @@ esac
             fs::create_directories(root / "project/new/__pycache__");
             std::ofstream(root / "project/new/a.py") << "pass";
             std::ofstream(root / "project/new/__pycache__/a.pyc") << "fixture";
+            fs::create_directories(root / "project/generated");
             previous = session.snapshot().generation;
             feed->pending = true;
             now += std::chrono::minutes(1);
@@ -176,6 +182,14 @@ esac
             if (session.snapshot().generation == previous) return;
             require(std::any_of(session.snapshot().rows.begin(), session.snapshot().rows.end(),
                                 [](const auto& row) { return row.kind == "Python bytecode"; }));
+#ifdef TEST_LUA
+            auto* search = find<nk::TextField>(window.child());
+            search->set_text("generated");
+            require(table->model()->row_count() == 1);
+            table->selection_model()->select(0);
+            require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
+            require(find<nk::TextArea>(window.child())->text().find("Lua: Site") != std::string::npos);
+#endif
             std::cout
                 << "Selection, sort, filter, modal cancellation and confirmed fixture cleanup passed\n";
             app.quit();

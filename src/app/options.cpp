@@ -36,7 +36,13 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
             o.log_json = true;
         else if (o.command == "history")
             throw std::runtime_error("Unknown history option");
-        else if (arg == "--caches")
+        else if (arg == "--rules") {
+            if (r.rules || o.command == "monitor")
+                throw std::runtime_error("Specify one rules file for inventory");
+            auto file = next();
+            if (file.empty()) throw std::runtime_error("Missing rules file");
+            r.rules = fs::absolute(file);
+        } else if (arg == "--caches")
             r.caches = true;
         else if (arg == "--docker")
             r.docker = true;

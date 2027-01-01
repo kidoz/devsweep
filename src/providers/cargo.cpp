@@ -161,7 +161,7 @@ void cargo_owners(Snapshot& snap, const Tools& tools) {
             auto path = target / profile;
             if (!tools.files.directory(path) || tools.files.canonical(path) != path) continue;
             auto it = std::find_if(snap.rows.begin(), snap.rows.end(),
-                                   [&](auto& f) { return within(path, f.path); });
+                                   [&](auto& f) { return !f.custom && within(path, f.path); });
             if (it == snap.rows.end()) {
                 if (!(tools.files.directory(path / ".fingerprint") &&
                       tools.files.directory(path / "deps")) &&
@@ -173,6 +173,10 @@ void cargo_owners(Snapshot& snap, const Tools& tools) {
                 row.kind = "Cargo";
                 row.evidence = "Configured Cargo directory and profile markers";
                 row.consequence = "Recompile workspace";
+                // Metadata may reveal an out-of-tree Cargo profile after the walk.
+                std::erase_if(snap.rows, [&](const auto& f) {
+                    return f.custom && (within(path, f.path) || within(f.path, path));
+                });
                 snap.rows.push_back(std::move(row));
                 it = std::prev(snap.rows.end());
             }

@@ -1,13 +1,17 @@
 #pragma once
 #include "resources.hpp"
+#include "rules.hpp"
 
 namespace devsweep {
 class ProviderRegistry;
 class LocalInventory final : public InventoryService, public VolumeSampler {
     const ProviderRegistry& providers;
 
+    RuleFactory create_rules;
+
   public:
-    explicit LocalInventory(const ProviderRegistry& providers) : providers(providers) {}
+    explicit LocalInventory(const ProviderRegistry& providers, RuleFactory rules = {})
+        : providers(providers), create_rules(std::move(rules)) {}
     Volume volume(const fs::path&) override;
     Snapshot discover(ScanRequest&, SnapshotId, const std::stop_token&, const EventSink&) override;
 };

@@ -30,6 +30,12 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
     s.started = std::time(nullptr);
     s.generation = id;
     if (req.roots.empty()) throw std::runtime_error("Select a project root");
+    std::string source;
+    if (req.rules && !stop.stop_requested()) {
+        if (!create_rules) throw std::runtime_error("Lua inventory rules disabled in this build");
+        source = files.read_regular(*req.rules, size_t{64} * 1024);
+        s.providers["Lua"] = "Available";
+    }
     std::set<fs::path> paths;
     std::set<std::pair<VolumeId, std::uint64_t>> identities;
     for (auto& path : req.roots) {
@@ -87,7 +93,18 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                 if (stop.stop_requested()) return;
                 try {
                     previous = 0;
-                    auto part = files.scan(root, stop, progress, excluded);
+                    std::unique_ptr<InventoryRules> rules;
+                    if (req.rules) {
+                        try {
+                            rules = create_rules(source, stop);
+                        } catch (const std::runtime_error& e) {
+                            // Preserve native findings and manifest discovery on invalid rules.
+                            std::lock_guard lock(guard);
+                            ++s.errors;
+                            s.issues.emplace_back(e.what());
+                        }
+                    }
+                    auto part = files.scan(root, stop, progress, excluded, rules.get());
                     std::lock_guard lock(guard);
                     visited += part.entries - previous;
                     merge(s, part);
@@ -127,6 +144,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
         worker();
     } else
         worker();
+    if (req.rules && s.errors) s.providers["Lua"] = "Incomplete inventory";
     providers.enrich(s, req, stop);
     for (auto& f : s.rows) {
         if (stop.stop_requested()) break;

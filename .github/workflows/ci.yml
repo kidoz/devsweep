@@ -15,11 +15,11 @@ jobs:
           "$RUNNER_TEMP/meson/bin/pip" install meson==1.13.1
           echo "$RUNNER_TEMP/meson/bin" >> "$GITHUB_PATH"
       - run: |
-          meson subprojects download json-c sqlite3
+          meson subprojects download json-c sqlite3 lua
           meson setup out --wrap-mode=nodownload -Dwerror=true -Ddesktop=disabled -Dhistory=enabled
           meson compile -C out
           meson test -C out --print-errorlogs
-          meson setup minimal --wrap-mode=nodownload -Dwerror=true -Ddesktop=disabled -Dhistory=disabled
+          meson setup minimal --wrap-mode=nodownload -Dwerror=true -Ddesktop=disabled -Dhistory=disabled -Dlua=disabled
           meson test -C minimal --print-errorlogs
 
   sanitizers:
@@ -32,7 +32,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/meson"
           . "$RUNNER_TEMP/meson/bin/activate"
           pip install meson==1.13.1
-          meson subprojects download json-c sqlite3
+          meson subprojects download json-c sqlite3 lua
           meson setup sanitized --wrap-mode=nodownload -Ddesktop=disabled -Dhistory=enabled \
             -Db_sanitize=address,undefined -Db_lundef=false -Dwerror=true
           meson compile -C sanitized
@@ -47,7 +47,7 @@ jobs:
       - run: brew install meson ninja pkgconf
       - name: Configure wrapped dependencies and verify the SDK consumer
         run: |
-          meson subprojects download json-c sqlite3 nodalkit
+          meson subprojects download json-c sqlite3 lua nodalkit
           meson setup out --buildtype=release --wrap-mode=nodownload -Dwerror=true -Ddesktop=enabled -Dhistory=enabled
           PKG_CONFIG_PATH="$PWD/out/meson-uninstalled" pkg-config --exact-version=0.9.1 nodalkit-uninstalled
           meson test -C out 'sdk consumer' --print-errorlogs
@@ -60,6 +60,8 @@ jobs:
           app="$RUNNER_TEMP/extracted/DevSweep/DevSweep.app"
           codesign --verify --deep --strict "$app"
           python3 tests/inventory.py "$app/Contents/MacOS/devsweep"
+          python3 tests/rules.py "$app/Contents/MacOS/devsweep"
+          grep -q Lua.org "$app/Contents/Resources/copyright"
           python3 tests/workflows.py "$app/Contents/MacOS/devsweep"
       - uses: actions/upload-artifact@v4
         with:
@@ -100,7 +102,7 @@ jobs:
           export XDG_RUNTIME_DIR=$(mktemp -d) WAYLAND_DISPLAY=devsweep
           weston -B headless --socket=devsweep --idle-time=0 &
           trap 'kill "$!"' EXIT
-          meson subprojects download json-c sqlite3 nodalkit
+          meson subprojects download json-c sqlite3 lua nodalkit
           meson setup build --buildtype=release --wrap-mode=nodownload -Dwerror=true -Ddesktop=enabled -Dhistory=enabled -Dnodalkit:vulkan=disabled
           meson compile -C build
           meson test -C build --print-errorlogs
@@ -119,6 +121,8 @@ jobs:
           weston -B headless --socket=devsweep --idle-time=0 &
           trap 'kill "$!"' EXIT
           python3 tests/inventory.py /usr/bin/devsweep
+          python3 tests/rules.py /usr/bin/devsweep
+          grep -q Lua.org /usr/share/doc/devsweep/copyright
           python3 tests/workflows.py /usr/bin/devsweep
           dbus-run-session -- /usr/bin/python3 tests/atspi.py /usr/bin/devsweep-desktop
           EOF

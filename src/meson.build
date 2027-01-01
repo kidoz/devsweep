@@ -12,10 +12,12 @@ providers = static_library('space_providers',
   'providers/cargo.cpp',
   'providers/docker.cpp',
   'providers/inventory.cpp',
+  'providers/rules.cpp',
   'providers/process.cpp',
   'providers/temporary.cpp',
   'providers/tool_json.cpp',
-  dependencies : [core_dep, json, threads],
+  dependencies : [core_dep, json, threads, lua],
+  cpp_args : lua.found() ? ['-DHAVE_LUA'] : [],
 )
 providers_dep = declare_dependency(
   link_with : providers,

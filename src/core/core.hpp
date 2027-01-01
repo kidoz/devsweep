@@ -77,7 +77,7 @@ struct Finding {
     Bytes allocated{}, logical{}, recovery{}, fingerprint{}, entries{};
     std::map<std::uint64_t, Link> links;
     std::time_t latest{};
-    bool partial{}, unsafe{}, pinned{}, size_known{true};
+    bool partial{}, unsafe{}, pinned{}, size_known{true}, custom{};
     std::optional<Operation> action;
     VolumeId volume() const;
     std::string status() const;
@@ -113,6 +113,7 @@ struct Settings {
 struct ScanRequest {
     std::vector<fs::path> roots;
     Settings settings;
+    std::optional<fs::path> rules;
     bool caches{}, docker{}, temporary{}, trust_cargo{};
     std::chrono::milliseconds timeout{10000};
 };

@@ -1,6 +1,6 @@
 project('devsweep', 'cpp', version : '0.3.1', meson_version : '>=1.1',
         default_options : ['cpp_std=c++20', 'warning_level=3',
-                           'force_fallback_for=json-c,sqlite3,nodalkit'])
+                           'force_fallback_for=json-c,sqlite3,nodalkit,lua'])
 
 if host_machine.system() not in ['darwin', 'linux']
   error('DevSweep supports macOS and Linux.')
@@ -15,6 +15,9 @@ sqlite = dependency('sqlite3', version : '>=3.31', required : get_option('histor
                     default_options : ['warning_level=1', 'default_library=static', 'all-extensions=disabled'])
 nk = dependency('nodalkit', version : '==0.9.1', required : get_option('desktop'),
                 fallback : ['nodalkit', 'nk_dep'])
+
+lua = dependency('lua', version : '==5.5.1', required : get_option('lua'),
+                 include_type : 'system', fallback : ['lua', 'lua_dep'])
 
 subdir('src')
 

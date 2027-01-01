@@ -9,7 +9,7 @@ struct Application::Components {
     NativeFilesystem files;
     NativeProcessRunner runner;
     ProviderRegistry providers{files, runner};
-    LocalInventory inventory{providers};
+    LocalInventory inventory{providers, lua_rules()};
     LocalCleanup cleanup{providers};
     LocalStore store;
     MonitoringService monitoring{inventory, store};
