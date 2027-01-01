@@ -146,22 +146,35 @@ CleanupLock::~CleanupLock() {
 }
 #ifdef HAVE_SQLITE
 namespace {
+class Statement {
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement{nullptr, sqlite3_finalize};
+
+  public:
+    Statement(sqlite3* db, const char* sql) {
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(db, sql, -1, &raw, nullptr) != SQLITE_OK)
+            throw std::runtime_error("History unavailable");
+        statement.reset(raw);
+    }
+    void run(std::initializer_list<std::string> values) {
+        // Release borrowed strings before the initializer list expires, also on failure.
+        struct Clear {
+            sqlite3_stmt* value;
+            ~Clear() { sqlite3_clear_bindings(value); }
+        } clear{statement.get()};
+        int i = 0;
+        for (const auto& v : values)
+            if (sqlite3_bind_text(statement.get(), ++i, v.c_str(), -1, SQLITE_STATIC) != SQLITE_OK)
+                throw std::runtime_error("History binding failed");
+        int rc = sqlite3_step(statement.get());
+        if (sqlite3_reset(statement.get()) != SQLITE_OK || (rc != SQLITE_DONE && rc != SQLITE_ROW))
+            throw std::runtime_error("History write failed");
+    }
+};
 struct Database {
     sqlite3* db = nullptr;
     void run(const char* sql, std::initializer_list<std::string> values = {}) {
-        sqlite3_stmt* statement = nullptr;
-        if (sqlite3_prepare_v2(db, sql, -1, &statement, nullptr) != SQLITE_OK)
-            throw std::runtime_error("History unavailable");
-        int i = 0;
-        // The strings outlive the statement, which is finalized before run returns.
-        for (const auto& v : values)
-            if (sqlite3_bind_text(statement, ++i, v.c_str(), -1, SQLITE_STATIC) != SQLITE_OK) {
-                sqlite3_finalize(statement);
-                throw std::runtime_error("History binding failed");
-            }
-        int rc = sqlite3_step(statement);
-        sqlite3_finalize(statement);
-        if (rc != SQLITE_DONE && rc != SQLITE_ROW) throw std::runtime_error("History write failed");
+        Statement(db, sql).run(values);
     }
     Database() {
         private_dir();
@@ -213,9 +226,9 @@ void LocalStore::record_snapshot(const Snapshot& s) {
         db.run("INSERT INTO roots VALUES(?,?)", {id, root.string()});
     for (auto& [_, v] : s.volumes)
         db.sample(v);
-    for (auto& f : s.rows)
-        db.run("INSERT INTO findings VALUES(?,?,?,?)",
-               {id, f.path.string(), f.kind, std::to_string(f.allocated)});
+    Statement insert(db.db, "INSERT INTO findings VALUES(?,?,?,?)");
+    for (const auto& f : s.rows)
+        insert.run({id, f.path.string(), f.kind, std::to_string(f.allocated)});
     db.run("COMMIT");
 }
 void LocalStore::record_volume(const Volume& v) {

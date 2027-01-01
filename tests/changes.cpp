@@ -34,6 +34,12 @@ int main() try {
     auto root = fs::canonical(path);
     fs::create_directories(root / "nested");
     fs::create_directory_symlink(root, root / "nested/link");
+    // FSEvents may batch earlier fixture creation into the first delivery.
+    // Test filtering independently of unrelated events in that batch.
+    for (auto internal : {"/p/.devsweep/settings", "/p/.hg/metadata", "/p/.git/index", "/p/.svn/wc.db"})
+        if (!internal_change(internal)) return 1;
+    for (auto relevant : {"/p/.git", "/p/.github/workflows", "/p/.devsweep-backup/notes", "/p/src"})
+        if (internal_change(relevant)) return 1;
     {
         ChangeFeed feed({root});
         wait_for([&] { return feed.active(); });
@@ -44,6 +50,10 @@ int main() try {
         wait_for([&] { return feed.active(); });
         feed.changed();
         std::ofstream(root / "new/file") << "two";
+        wait_for([&] { return feed.changed(); });
+        fs::rename(root / "new/file", root / "new/moved");
+        wait_for([&] { return feed.changed(); });
+        fs::remove(root / "new/moved");
         wait_for([&] { return feed.changed(); });
     }
     fs::remove_all(root);

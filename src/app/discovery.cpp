@@ -15,8 +15,11 @@ void merge(Snapshot& snap, Inventory& part) {
     snap.mounts_skipped += part.mounts_skipped;
     snap.issues.insert(snap.issues.end(), part.issues.begin(), part.issues.end());
     snap.manifests.insert(snap.manifests.end(), part.manifests.begin(), part.manifests.end());
-    snap.rows.insert(snap.rows.end(), std::make_move_iterator(part.rows.begin()),
-                     std::make_move_iterator(part.rows.end()));
+    if (snap.rows.empty())
+        snap.rows = std::move(part.rows);
+    else
+        snap.rows.insert(snap.rows.end(), std::make_move_iterator(part.rows.begin()),
+                         std::make_move_iterator(part.rows.end()));
 }
 } // namespace
 
@@ -29,14 +32,17 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
     if (req.roots.empty()) throw std::runtime_error("Select a project root");
     std::set<fs::path> paths;
     std::set<std::pair<VolumeId, std::uint64_t>> identities;
-    for (auto& path : req.roots)
+    for (auto& path : req.roots) {
+        if (stop.stop_requested()) break;
         paths.insert(files.canonical(path));
+    }
     struct Group {
         std::vector<fs::path> roots;
         std::vector<Finding> caches;
     };
     std::map<VolumeId, Group> groups;
     for (auto& path : paths) {
+        if (stop.stop_requested()) break;
         auto v = files.sample(path, req.settings);
         if (!identities.emplace(v.id, files.identify(path, path).inode).second) continue;
         auto& roots = groups[v.id].roots;
@@ -116,12 +122,15 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
             }
         }
     };
-    {
+    if (work.size() > 1) {
         std::jthread first(worker);
-        if (work.size() > 1) worker();
-    }
+        worker();
+    } else
+        worker();
     providers.enrich(s, req, stop);
     for (auto& f : s.rows) {
+        if (stop.stop_requested()) break;
+        if (!f.action) f.links.clear();
         if (f.category == Category::Docker) continue;
         if (f.unsafe) f.evidence += " • excluded content or ownership mismatch";
         if (!s.volumes.contains(f.volume())) {
@@ -136,13 +145,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
     }
     s.interrupted |= stop.stop_requested();
     s.finished = std::time(nullptr);
-    rank(s);
-    std::stable_sort(s.rows.begin(), s.rows.end(), [&](auto& a, auto& b) {
-        auto gap = [&](const Finding& f) -> Bytes {
-            return f.category == Category::Docker ? 0 : s.volumes.at(f.volume()).gap();
-        };
-        return gap(a) > gap(b);
-    });
+    if (!s.interrupted) rank(s);
     return s;
 }
 } // namespace devsweep

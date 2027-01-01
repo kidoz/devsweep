@@ -9,12 +9,13 @@ namespace devsweep {
 namespace {
 // Reconcile completed walks. A parent's timestamp cannot establish that its descendants are unchanged.
 size_t changed_resources(const Snapshot& previous, const Snapshot& fresh) {
-    std::map<std::pair<std::string, fs::path>, const Finding*> prior;
+    // Both snapshots outlive this index. Borrow keys instead of copying every path.
+    std::map<std::pair<std::string_view, std::string_view>, const Finding*> prior;
     for (auto& row : previous.rows)
-        prior[{row.kind, row.path}] = &row;
+        prior[{row.kind, row.path.native()}] = &row;
     size_t changed = 0;
     for (auto& row : fresh.rows) {
-        auto it = prior.find({row.kind, row.path});
+        auto it = prior.find({row.kind, row.path.native()});
         if (it == prior.end()) {
             ++changed;
             continue;

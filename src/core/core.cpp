@@ -49,11 +49,16 @@ bool eligible(const Finding& f, Policy policy) {
            (f.category != Category::Projects ||
             (f.latest && f.latest <= std::time(nullptr) - 86400LL * policy.days));
 }
-void rank(Inventory& inventory) {
-    std::sort(inventory.rows.begin(), inventory.rows.end(), [](auto& a, auto& b) {
+void rank(Snapshot& inventory) {
+    std::sort(inventory.rows.begin(), inventory.rows.end(), [&](const auto& a, const auto& b) {
         if (a.category != b.category &&
             (a.category == Category::Docker || b.category == Category::Docker))
             return b.category == Category::Docker;
+        if (inventory.volumes.size() > 1 && a.category != Category::Docker && a.volume() != b.volume()) {
+            auto left = inventory.volumes.at(a.volume()).gap();
+            auto right = inventory.volumes.at(b.volume()).gap();
+            if (left != right) return left > right;
+        }
         if (a.allocated != b.allocated) return a.allocated > b.allocated;
         return a.path < b.path;
     });

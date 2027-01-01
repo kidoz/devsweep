@@ -280,7 +280,7 @@ struct Walker {
                 ++result.mounts_skipped;
                 row.unsafe = true;
             } else if (S_ISDIR(st.st_mode)) {
-                if (excluded.contains(path / entry->d_name)) {
+                if (!excluded.empty() && excluded.contains(path / entry->d_name)) {
                     row.unsafe = true;
                     continue;
                 }
@@ -343,6 +343,8 @@ struct Walker {
             local.partial = result.errors != before;
             for (auto& [inode, link] : local.links)
                 if (link.count == link.total) local.recovery += link.blocks;
+            // Only potentially actionable scopes need per-inode overlap data after measurement.
+            if (!force && local.kind != "Cargo") local.links.clear();
             if (result.links_skipped > skipped) local.evidence += " • links skipped";
             result.rows.push_back(std::move(local));
         }
@@ -360,7 +362,6 @@ Inventory collect(const fs::path& root, const std::stop_token& stop, Progress pr
         throw std::runtime_error("Root changed during scan");
     Walker walker{{}, id, {id.inode}, stop, std::move(progress), excluded, force, go_build};
     walker.walk(dir.get(), resolved, {}, {}, nullptr);
-    rank(walker.result);
     return std::move(walker.result);
 }
 } // namespace
@@ -374,8 +375,7 @@ DirectoryId identify(const fs::path& root, const fs::path& path) {
 Volume sample(const fs::path& path, const Settings& settings) {
     auto id = identify(path, path).volume;
     auto space = fs::space(path);
-    return {id, path, space.available, space.capacity,
-            settings.targets.contains(id) ? settings.targets.at(id) : 50 * GiB};
+    return {id, path, space.available, space.capacity, settings.target(id)};
 }
 Inventory scan(const fs::path& root, const std::stop_token& stop, Progress progress,
                const std::set<fs::path>& excluded) {

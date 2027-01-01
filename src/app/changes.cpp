@@ -16,6 +16,11 @@
 #endif
 
 namespace devsweep {
+bool internal_change(std::string_view path) {
+    return path == ".devsweep" || path.ends_with("/.devsweep") ||
+           path.find("/.devsweep/") != path.npos || path.find("/.git/") != path.npos ||
+           path.find("/.hg/") != path.npos || path.find("/.svn/") != path.npos;
+}
 ChangeFeed::ChangeFeed(std::vector<fs::path> roots)
     : worker([this, roots = std::move(roots)](const std::stop_token& stop) {
           try {
@@ -50,8 +55,7 @@ void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token
             std::string_view path(names[i]);
             if ((flags[i] & (unsigned(kFSEventStreamEventFlagMustScanSubDirs) |
                              unsigned(kFSEventStreamEventFlagRootChanged))) ||
-                (path.find("/.devsweep/") == path.npos && !path.ends_with("/.devsweep") &&
-                 path.find("/.git/") == path.npos))
+                !internal_change(path))
                 self->dirty = true;
         }
     };
@@ -148,7 +152,7 @@ void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token
             for (size_t offset = 0; offset < static_cast<size_t>(length);) {
                 auto record = reinterpret_cast<const inotify_event*>(buffer.data() + offset);
                 offset += sizeof(inotify_event) + record->len;
-                if (record->len && std::string_view(record->name) == ".devsweep") continue;
+                if (record->len && internal_change(record->name)) continue;
                 dirty = true;
                 if (record->mask &
                         (IN_IGNORED | IN_Q_OVERFLOW | IN_MOVE_SELF | IN_DELETE_SELF | IN_UNMOUNT) ||

@@ -24,6 +24,25 @@ void test_alerts() {
     require(alerts.entered(v, {}));
 }
 
+void test_ranking() {
+    Snapshot s;
+    s.volumes.emplace(1, Volume{1, "/a", GiB, 100 * GiB, 2 * GiB});
+    s.volumes.emplace(2, Volume{2, "/b", GiB, 100 * GiB, 5 * GiB});
+    auto add = [&](VolumeId id, Bytes bytes) {
+        Finding row;
+        row.id = DirectoryId{"/", "a", id, 1, 1};
+        row.allocated = bytes;
+        if (!id) row.category = Category::Docker;
+        s.rows.push_back(row);
+    };
+    add(0, 100);
+    add(1, 90);
+    add(2, 50);
+    add(2, 70);
+    rank(s);
+    require(s.rows[0].allocated == 70 && s.rows[1].allocated == 50 && s.rows[2].allocated == 90 &&
+            s.rows[3].category == Category::Docker);
+}
 void test_shared_links() {
     Plan p{};
     Finding f;
@@ -42,6 +61,7 @@ void test_shared_links() {
 int main() {
     try {
         test_alerts();
+        test_ranking();
         test_shared_links();
         std::cout << "Alerts and shared links passed\n";
     } catch (const std::exception& e) {

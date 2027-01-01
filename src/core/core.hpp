@@ -176,7 +176,7 @@ class Alerts {
 };
 bool within(const fs::path& path, const fs::path& root);
 bool eligible(const Finding&, Policy);
-void rank(Inventory&);
+void rank(Snapshot&);
 void estimate(Plan&);
 std::string size_label(Bytes);
 std::string display(std::string_view);

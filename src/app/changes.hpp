@@ -4,6 +4,9 @@
 #include <thread>
 
 namespace devsweep {
+// VCS marker creation itself still matters for cleanup eligibility.
+bool internal_change(std::string_view path);
+
 // All decisions run on the UI thread. Pending changes survive a busy window.
 class RefreshSchedule {
     using Clock = std::chrono::steady_clock;
