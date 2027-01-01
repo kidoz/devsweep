@@ -12,15 +12,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build pkg-config
           python3 -m venv "$RUNNER_TEMP/meson"
-          "$RUNNER_TEMP/meson/bin/pip" install meson
+          "$RUNNER_TEMP/meson/bin/pip" install meson==1.13.1
           echo "$RUNNER_TEMP/meson/bin" >> "$GITHUB_PATH"
       - run: |
           meson subprojects download json-c sqlite3
-          meson setup out --wrap-mode=nodownload -Ddesktop=disabled -Dhistory=enabled
+          meson setup out --wrap-mode=nodownload -Dwerror=true -Ddesktop=disabled -Dhistory=enabled
           meson compile -C out
           meson test -C out --print-errorlogs
-          meson setup minimal --wrap-mode=nodownload -Ddesktop=disabled -Dhistory=disabled
+          meson setup minimal --wrap-mode=nodownload -Dwerror=true -Ddesktop=disabled -Dhistory=disabled
           meson test -C minimal --print-errorlogs
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config
+          python3 -m venv "$RUNNER_TEMP/meson"
+          . "$RUNNER_TEMP/meson/bin/activate"
+          pip install meson==1.13.1
+          meson subprojects download json-c sqlite3
+          meson setup sanitized --wrap-mode=nodownload -Ddesktop=disabled -Dhistory=enabled \
+            -Db_sanitize=address,undefined -Db_lundef=false -Dwerror=true
+          meson compile -C sanitized
+          meson test -C sanitized --print-errorlogs --timeout-multiplier 3
 
   desktop:
     runs-on: macos-latest
@@ -32,7 +48,7 @@ jobs:
       - name: Configure wrapped dependencies and verify the SDK consumer
         run: |
           meson subprojects download json-c sqlite3 nodalkit
-          meson setup out --buildtype=release --wrap-mode=nodownload -Ddesktop=enabled -Dhistory=enabled
+          meson setup out --buildtype=release --wrap-mode=nodownload -Dwerror=true -Ddesktop=enabled -Dhistory=enabled
           PKG_CONFIG_PATH="$PWD/out/meson-uninstalled" pkg-config --exact-version=0.9.1 nodalkit-uninstalled
           meson test -C out 'sdk consumer' --print-errorlogs
       - run: |
@@ -43,12 +59,27 @@ jobs:
           app="$RUNNER_TEMP/extracted/DevSweep/DevSweep.app"
           codesign --verify --deep --strict "$app"
           python3 tests/inventory.py "$app/Contents/MacOS/devsweep"
+          python3 tests/workflows.py "$app/Contents/MacOS/devsweep"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-macos
+          path: out/release/*.zip
+          if-no-files-found: error
 
   wayland:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     container: debian:trixie
     steps:
       - run: |
+          test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
           apt-get update
           apt-get install -y --no-install-recommends build-essential python3-venv ninja-build pkg-config \
             libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libfreetype-dev \
@@ -69,11 +100,49 @@ jobs:
           weston -B headless --socket=devsweep --idle-time=0 &
           trap 'kill "$!"' EXIT
           meson subprojects download json-c sqlite3 nodalkit
-          meson setup build --buildtype=release --wrap-mode=nodownload -Ddesktop=enabled -Dhistory=enabled -Dnodalkit:vulkan=disabled
+          meson setup build --buildtype=release --wrap-mode=nodownload -Dwerror=true -Ddesktop=enabled -Dhistory=enabled -Dnodalkit:vulkan=disabled
           meson compile -C build
           meson test -C build --print-errorlogs
           python3 packaging/package.py build artifacts
-          dpkg-deb -x artifacts/*.deb extracted
-          python3 tests/inventory.py extracted/usr/bin/devsweep
-          dbus-run-session -- /usr/bin/python3 tests/atspi.py extracted/usr/bin/devsweep-desktop
           EOF
+      - name: Verify the installed package and the Wayland accessibility tree
+        run: |
+          cd /work
+          dpkg --path-include='/usr/share/doc/devsweep/*' -i artifacts/*.deb
+          test -z "$(dpkg -V devsweep)"
+          ldd /usr/bin/devsweep-desktop | grep libNodalKit
+          runuser -u tester -- sh -e <<'EOF'
+          export XDG_RUNTIME_DIR=$(mktemp -d) WAYLAND_DISPLAY=devsweep
+          weston -B headless --socket=devsweep --idle-time=0 &
+          trap 'kill "$!"' EXIT
+          python3 tests/inventory.py /usr/bin/devsweep
+          python3 tests/workflows.py /usr/bin/devsweep
+          dbus-run-session -- /usr/bin/python3 tests/atspi.py /usr/bin/devsweep-desktop
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-debian-${{ matrix.arch }}
+          path: /work/artifacts/*.deb
+          if-no-files-found: error
+
+  packages:
+    needs: [cli, sanitizers, desktop, wayland]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: packages
+      - run: |
+          cd packages
+          test -f devsweep-*-macos-arm64.zip
+          test -f devsweep_*_amd64.deb
+          test -f devsweep_*_arm64.deb
+          sha256sum *.zip *.deb > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: devsweep-verified
+          path: packages/
+          if-no-files-found: error
