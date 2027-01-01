@@ -1,0 +1,166 @@
+#pragma once
+#include <chrono>
+#include <cstdint>
+#include <ctime>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+namespace devsweep {
+namespace fs = std::filesystem;
+using Bytes = std::uint64_t;
+using VolumeId = std::uint64_t;
+using SnapshotId = std::uint64_t;
+using PlanId = std::uint64_t;
+constexpr Bytes GiB = 1ULL << 30;
+
+struct DirectoryId {
+    fs::path root, relative;
+    VolumeId volume{};
+    std::uint64_t inode{}, root_inode{};
+    bool operator==(const DirectoryId&) const = default;
+};
+struct ToolCache {
+    fs::path executable;
+    std::string kind;
+    DirectoryId directory;
+    std::string installation;
+    bool operator==(const ToolCache&) const = default;
+};
+struct DockerObject {
+    std::string engine, kind, name, metadata;
+    bool operator==(const DockerObject&) const = default;
+};
+using ResourceId = std::variant<DirectoryId, ToolCache, DockerObject>;
+struct CargoProfileClean {
+    fs::path workspace, target;
+    std::string profile;
+};
+struct ClearNuGetCache {
+    std::string kind;
+};
+struct ClearNpmCache {};
+struct ClearGoBuildCache {};
+struct ClearGoModuleCache {};
+struct RemoveImage {
+    std::string id;
+};
+using Operation = std::variant<CargoProfileClean, ClearNuGetCache, ClearNpmCache, ClearGoBuildCache,
+                               ClearGoModuleCache, RemoveImage>;
+enum class Category { Projects, Caches, Docker, Temporary };
+struct Link {
+    Bytes blocks{}, count{}, total{};
+};
+struct Finding {
+    ResourceId id;
+    fs::path path;
+    std::string kind, evidence, consequence;
+    std::vector<fs::path> owners;
+    Category category = Category::Projects;
+    Bytes allocated{}, logical{}, recovery{}, fingerprint{}, entries{};
+    std::map<std::uint64_t, Link> links;
+    std::time_t latest{};
+    bool partial{}, unsafe{}, pinned{}, size_known{true};
+    std::optional<Operation> action;
+    VolumeId volume() const;
+    std::string status() const;
+};
+struct Inventory {
+    std::vector<Finding> rows;
+    std::size_t errors{}, links_skipped{}, mounts_skipped{}, entries{};
+    std::vector<std::string> issues;
+    std::vector<fs::path> manifests;
+};
+struct Volume {
+    VolumeId id{};
+    fs::path root;
+    Bytes available{}, capacity{}, target{};
+    Bytes gap() const { return target > available ? target - available : 0; }
+};
+struct Settings {
+    std::set<fs::path> pins;
+    std::map<VolumeId, Bytes> targets;
+    bool operator==(const Settings&) const = default;
+};
+struct ScanRequest {
+    std::vector<fs::path> roots;
+    Settings settings;
+    bool caches{}, docker{}, temporary{}, trust_cargo{};
+    std::chrono::milliseconds timeout{10000};
+};
+struct Snapshot : Inventory {
+    SnapshotId generation{};
+    std::vector<fs::path> roots;
+    std::map<VolumeId, Volume> volumes;
+    std::map<std::string, std::string> providers;
+    std::time_t started{}, finished{};
+    bool interrupted{};
+    std::optional<size_t> changes;
+};
+struct Policy {
+    unsigned days{30};
+};
+struct PlanItem {
+    Finding finding;
+    Operation operation;
+    fs::path executable;
+    std::string tool_identity;
+    std::vector<fs::path> scope;
+    std::chrono::steady_clock::time_point expiry;
+};
+struct Plan {
+    PlanId revision{};
+    SnapshotId generation{};
+    std::vector<PlanItem> items;
+    std::map<VolumeId, Bytes> estimates;
+};
+struct Confirmation {
+    PlanId revision{};
+    bool accepted{};
+};
+struct Outcome {
+    ResourceId id;
+    std::string state, reason;
+    std::optional<Bytes> before, after;
+    std::time_t time{};
+    fs::path resource;
+};
+using Receipt = std::vector<Outcome>;
+struct Event {
+    SnapshotId generation;
+    std::string message;
+    std::size_t entries{};
+    std::optional<Volume> sample{};
+};
+using EventSink = std::function<void(Event)>;
+struct MonitorOptions {
+    std::vector<fs::path> roots;
+    std::chrono::milliseconds interval{std::chrono::minutes(5)};
+    Bytes minimum{20 * GiB}, margin{2 * GiB};
+    double fraction{0.10}, fraction_margin{0.02};
+};
+class Alerts {
+    std::set<VolumeId> low;
+
+  public:
+    bool active(VolumeId id) const { return low.contains(id); }
+    bool entered(const Volume&, const MonitorOptions&);
+};
+bool within(const fs::path& path, const fs::path& root);
+bool eligible(const Finding&, Policy);
+void rank(Inventory&);
+void estimate(Plan&);
+std::string size_label(Bytes);
+std::string display(std::string_view);
+std::string summary(const Volume&);
+std::string details(const Finding&);
+std::string review(const Plan&, const Snapshot&);
+} // namespace devsweep
