@@ -2,11 +2,16 @@
 #include "core.hpp"
 
 namespace devsweep {
+// Reject stale saves so another window cannot silently erase pins.
+struct SettingsChange {
+    const Settings& previous;
+    const Settings& next;
+};
 class SettingsStore {
   public:
     virtual ~SettingsStore() = default;
     virtual Settings load_settings() = 0;
-    virtual void save_settings(const Settings&) = 0;
+    virtual void save_settings(SettingsChange) = 0;
 };
 
 struct VolumeSample {

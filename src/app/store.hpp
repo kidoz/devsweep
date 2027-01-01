@@ -6,7 +6,7 @@ fs::path state_dir();
 class LocalStore final : public SettingsStore, public HistoryStore, public CleanupJournal {
   public:
     Settings load_settings() override;
-    void save_settings(const Settings&) override;
+    void save_settings(SettingsChange) override;
     History read_history() override;
     void record_snapshot(const Snapshot&) override;
     void record_volume(const Volume&) override;

@@ -76,6 +76,46 @@ class Inventory(unittest.TestCase):
         filtered = json.loads(subprocess.check_output([cli, 'scan', self.root, '--days', '1', '--json']))
         self.assertEqual(filtered["resources"], [])
 
+    def test_settings_migration(self):
+        self.file('project/package.json')
+        self.file('project/node_modules/file')
+        state = self.root / '.devsweep'
+        state.mkdir(mode=0o700)
+        settings = state / 'settings'
+        legacy = f'devsweep-1\npin "{self.root}/project"\ntarget {self.root.stat().st_dev} 123\n'
+        settings.write_text(legacy)
+        self.assertIn('Pinned', self.scan())
+        self.assertEqual(settings.read_text(), legacy)
+        result = json.loads(subprocess.check_output(
+            [cli, 'scan', self.root, '--monitor-seconds', '45', '--json']
+        ))
+        self.assertTrue(result['resources'][0]['pinned'])
+        self.assertEqual(result['volumes'][0]['target_bytes'], 123)
+        migrated = settings.read_text()
+        self.assertTrue(migrated.startswith("devsweep-2\nmonitor-seconds 45\n"))
+        self.assertIn('Pinned', self.scan())
+        self.assertEqual(settings.stat().st_mode & 0o077, 0)
+        for seconds in ('0', '4', '86401'):
+            rejected = subprocess.run(
+                [cli, "scan", self.root, "--monitor-seconds", seconds], check=False, capture_output=True
+            )
+            self.assertEqual(rejected.returncode, 2)
+            self.assertEqual(settings.read_text(), migrated)
+
+    def test_settings_reject_invalid(self):
+        state = self.root / '.devsweep'
+        state.mkdir(mode=0o700)
+        settings = state / 'settings'
+        for data in ('devsweep-3\n', 'devsweep-2\n', 'devsweep-2\nmonitor-seconds 0\n',
+                     'devsweep-2\nmonitor-seconds 5\nmonitor-seconds 5\n',
+                     'devsweep-1\ntarget 10 -1\n', 'devsweep-1\npin "relative"\n'):
+            settings.write_text(data)
+            rejected = subprocess.run(
+                [cli, 'scan', self.root, '--target-gib', '1'], check=False, capture_output=True
+            )
+            self.assertEqual(rejected.returncode, 2, data)
+            self.assertEqual(settings.read_text(), data)
+
     def test_rust(self):
         self.file('app/Cargo.toml')
         for profile in ('debug', 'release'):

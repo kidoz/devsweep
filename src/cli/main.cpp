@@ -79,11 +79,8 @@ int main(int argc, char** argv) {
         });
         auto stop = source.get_token();
         if (o.command == "monitor") {
-            session.monitor({o.request.roots}, stop, [&](Event e) {
-                if (e.sample)
-                    e.sample->target = o.request.settings.targets.contains(e.sample->id)
-                                           ? o.request.settings.targets.at(e.sample->id)
-                                           : 50 * GiB;
+            session.monitor({o.request.roots, o.request.settings.monitor_interval}, stop, [&](Event e) {
+                if (e.sample) e.sample->target = o.request.settings.target(e.sample->id);
                 if (log) diagnostic("monitor", e.sample ? e.message.c_str() : "error");
                 if (json)
                     std::cout << report(e) << '\n' << std::flush;
@@ -173,7 +170,8 @@ int main(int argc, char** argv) {
                       << "\nUsage: devsweep scan|monitor|preview|clean ROOT... [--select PATH_OR_ID] "
                          "[--caches] [--docker] [--temp] [--trust-cargo] [--days N] [--pin PATH] "
                          "[--unpin PATH] "
-                         "[--target-gib N] [--progress] [--timeout-ms N] [--json] [--log-json]\n       "
+                         "[--target-gib N] [--monitor-seconds N] [--progress] [--timeout-ms N] [--json] "
+                         "[--log-json]\n       "
                          "devsweep history [--json] [--log-json]\n";
         return 2;
     }

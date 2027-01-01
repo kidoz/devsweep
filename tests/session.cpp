@@ -1,7 +1,10 @@
 #include "application.hpp"
+#include <atomic>
+#include <barrier>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 #include <unistd.h>
 using namespace devsweep;
 void require(bool ok) {
@@ -36,6 +39,26 @@ int main() try {
         monitor.request_stop();
     });
     require(samples == 1);
+    // Two windows editing the same old settings may not overwrite each other's pins.
+    const auto previous = application.settings().load_settings();
+    std::barrier start(2);
+    std::atomic_int written{};
+    auto save = [&](const char* pin) {
+        auto next = previous;
+        next.pins.insert(pin);
+        start.arrive_and_wait();
+        try {
+            application.settings().save_settings({previous, next});
+            ++written;
+        } catch (const std::runtime_error& error) {
+            require(std::string_view(error.what()).starts_with("Settings changed"));
+        }
+    };
+    {
+        std::jthread a(save, "/first"), b(save, "/second");
+    }
+    auto saved = application.settings().load_settings();
+    require(written == 1 && saved.pins.size() == 1);
     fs::remove_all(path);
     std::cout << "Cancellation, change tracking and monitoring passed\n";
     return 0;

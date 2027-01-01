@@ -365,8 +365,9 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     void start_monitor() {
         feed.emplace(opts.request.roots);
         monitor = std::jthread(
-            [this, weak = weak_from_this(), roots = opts.request.roots](const std::stop_token& token) {
-                session.monitor({roots}, token, [&](Event e) {
+            [this, weak = weak_from_this(), roots = opts.request.roots,
+             interval = opts.request.settings.monitor_interval](const std::stop_token& token) {
+                session.monitor({roots, interval}, token, [&](Event e) {
                     if (opts.log_json) diagnostic("monitor", e.sample ? e.message.c_str() : "error");
                     app.event_loop().post([weak, e = std::move(e)] {
                         auto c = weak.lock();
@@ -540,12 +541,14 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         pin = button(detail, "Pin project", [this] {
             if (!focused || busy) return;
             auto& f = data.rows[*focused];
-            auto& pins = opts.request.settings.pins;
+            auto next = opts.request.settings;
+            auto& pins = next.pins;
             if (f.pinned)
                 pins.erase(f.owners.front());
             else
                 pins.insert(f.owners.front());
-            settings.save_settings(opts.request.settings);
+            settings.save_settings({opts.request.settings, next});
+            opts.request.settings = std::move(next);
             scan();
         });
         toggle = button(detail, "Add to review", [this] {
@@ -575,11 +578,13 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             auto s = target->text();
             unsigned v{};
             auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-            if (ec != std::errc{} || p != s.data() + s.size() || v > 1000000)
+            if (ec != std::errc{} || p != s.data() + s.size() || v > Settings::max_target_gib)
                 throw std::runtime_error("Enter whole GiB");
+            auto next = opts.request.settings;
             for (auto& [id, _] : data.volumes)
-                opts.request.settings.targets[id] = GiB * v;
-            settings.save_settings(opts.request.settings);
+                next.targets[id] = GiB * v;
+            settings.save_settings({opts.request.settings, next});
+            opts.request.settings = std::move(next);
             scan();
         });
         body->append(detail);

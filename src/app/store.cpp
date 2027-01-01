@@ -1,4 +1,6 @@
 #include "store.hpp"
+#include <charconv>
+#include <fcntl.h>
 #include <fstream>
 #include <iomanip>
 #include <memory>
@@ -25,45 +27,109 @@ void private_dir() {
     if (lstat(dir.c_str(), &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 0077U))
         throw std::runtime_error("Expected private ~/.devsweep directory");
 }
+struct Descriptor {
+    int fd;
+    ~Descriptor() {
+        if (fd >= 0) close(fd);
+    }
+};
+Bytes read_number(std::istream& in) {
+    std::string text;
+    if (!(in >> text)) throw std::runtime_error("Missing setting value");
+    Bytes number{};
+    auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+    if (error != std::errc{} || end != text.data() + text.size())
+        throw std::runtime_error("Invalid setting value");
+    return number;
+}
+void validate(const Settings& settings) {
+    if (!Settings::valid_interval(settings.monitor_interval))
+        throw std::runtime_error("Invalid monitor interval");
+    for (const auto& [_, bytes] : settings.targets)
+        if (bytes > Settings::max_target_gib * GiB) throw std::runtime_error("Invalid target");
+    for (const auto& pin : settings.pins)
+        if (!pin.is_absolute() || pin.native().find('\0') != std::string::npos)
+            throw std::runtime_error("Invalid pin");
+}
 } // namespace
 Settings LocalStore::load_settings() {
     Settings settings;
     auto path = state_dir() / "settings";
-    if (!fs::exists(path)) return settings;
+    if (!fs::exists(fs::symlink_status(path))) return settings;
     private_dir();
-    std::ifstream in(path);
+    Descriptor input{open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+    struct stat st{};
+    if (input.fd < 0 || fstat(input.fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid())
+        throw std::runtime_error("Expected regular settings file");
+    std::string data;
+    char buffer[4096];
+    for (;;) {
+        auto n = read(input.fd, buffer, sizeof(buffer));
+        if (!n) break;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) throw std::runtime_error("Cannot read settings");
+        data.append(buffer, static_cast<size_t>(n));
+    }
+    std::istringstream in(std::move(data));
     std::string key;
-    if (!(in >> key) || key != "devsweep-1") throw std::runtime_error("Unsupported settings");
+    if (!(in >> key)) throw std::runtime_error("Missing settings version");
+    if (key == "devsweep-2") {
+        if (!(in >> key) || key != "monitor-seconds")
+            throw std::runtime_error("Missing monitor interval");
+        auto seconds = read_number(in);
+        if (seconds > 86400) throw std::runtime_error("Invalid monitor interval");
+        settings.monitor_interval = std::chrono::seconds(seconds);
+    } else if (key != "devsweep-1")
+        throw std::runtime_error("Unsupported settings version");
     while (in >> key) {
         if (key == "pin") {
-            std::string path;
-            if (!(in >> std::quoted(path)) || !fs::path(path).is_absolute())
-                throw std::runtime_error("Invalid pin");
-            settings.pins.insert(path);
+            std::string pin;
+            if (!(in >> std::quoted(pin))) throw std::runtime_error("Invalid pin");
+            settings.pins.insert(pin);
         } else if (key == "target") {
-            VolumeId id;
-            Bytes target;
-            if (!(in >> id >> target)) throw std::runtime_error("Invalid target");
-            settings.targets[id] = target;
+            auto id = read_number(in);
+            if (!settings.targets.emplace(id, read_number(in)).second)
+                throw std::runtime_error("Duplicate target");
         } else
             throw std::runtime_error("Unknown setting");
     }
-    if (!in.eof()) throw std::runtime_error("Cannot read settings");
+    validate(settings);
     return settings;
 }
-void LocalStore::save_settings(const Settings& settings) {
+void LocalStore::save_settings(SettingsChange change) {
+    const auto& settings = change.next;
+    validate(settings);
     private_dir();
-    auto temp = state_dir() / ("settings." + std::to_string(getpid()));
-    std::ofstream out;
+    auto dir = state_dir();
+    Descriptor lock{open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    if (lock.fd < 0 || flock(lock.fd, LOCK_EX)) throw std::runtime_error("Cannot lock settings");
+    if (load_settings() != change.previous)
+        throw std::runtime_error("Settings changed. Reopen before editing.");
+    std::ostringstream out;
     out.exceptions(std::ios::badbit | std::ios::failbit);
-    out.open(temp);
-    out << "devsweep-1\n";
+    out << "devsweep-2\nmonitor-seconds " << settings.monitor_interval.count() << '\n';
     for (auto& path : settings.pins)
         out << "pin " << std::quoted(path.string()) << "\n";
     for (auto& [id, target] : settings.targets)
         out << "target " << id << " " << target << "\n";
-    out.close();
-    fs::rename(temp, state_dir() / "settings");
+    auto data = out.str();
+    auto temp = (dir / "settings.XXXXXX").string();
+    Descriptor file{mkstemp(temp.data())};
+    if (file.fd < 0) throw std::runtime_error("Cannot create settings file");
+    try {
+        size_t offset = 0;
+        while (offset < data.size()) {
+            auto n = write(file.fd, data.data() + offset, data.size() - offset);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) throw std::runtime_error("Cannot write settings");
+            offset += static_cast<size_t>(n);
+        }
+        if (fsync(file.fd)) throw std::runtime_error("Cannot sync settings");
+        fs::rename(temp, dir / "settings");
+    } catch (...) {
+        unlink(temp.c_str());
+        throw;
+    }
 }
 CleanupLock::CleanupLock() {
     auto path = "/tmp/devsweep-clean-" + std::to_string(geteuid()) + ".lock";

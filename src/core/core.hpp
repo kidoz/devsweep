@@ -95,8 +95,19 @@ struct Volume {
     Bytes gap() const { return target > available ? target - available : 0; }
 };
 struct Settings {
+    static constexpr Bytes default_target = 50 * GiB;
+    static constexpr unsigned max_target_gib = 1000000;
+    static constexpr std::chrono::seconds default_interval{300};
+    static constexpr bool valid_interval(std::chrono::seconds interval) {
+        return interval >= std::chrono::seconds(5) && interval <= std::chrono::hours(24);
+    }
     std::set<fs::path> pins;
     std::map<VolumeId, Bytes> targets;
+    std::chrono::seconds monitor_interval{default_interval};
+    Bytes target(VolumeId id) const {
+        auto found = targets.find(id);
+        return found == targets.end() ? default_target : found->second;
+    }
     bool operator==(const Settings&) const = default;
 };
 struct ScanRequest {
@@ -152,7 +163,7 @@ struct Event {
 using EventSink = std::function<void(Event)>;
 struct MonitorOptions {
     std::vector<fs::path> roots;
-    std::chrono::milliseconds interval{std::chrono::minutes(5)};
+    std::chrono::milliseconds interval{Settings::default_interval};
     Bytes minimum{20 * GiB}, margin{2 * GiB};
     double fraction{0.10}, fraction_margin{0.02};
 };

@@ -27,7 +27,10 @@ struct MemoryStore final : SettingsStore, HistoryStore, CleanupJournal {
     bool refuse_finish{};
 
     Settings load_settings() override { return settings; }
-    void save_settings(const Settings& value) override { settings = value; }
+    void save_settings(SettingsChange update) override {
+        require(settings == update.previous);
+        settings = update.next;
+    }
     History read_history() override { return {{}, {}, "Test history"}; }
     void record_snapshot(const Snapshot& snapshot) override { recorded = snapshot.generation; }
     void record_volume(const Volume& volume) override { sampled = volume.id; }

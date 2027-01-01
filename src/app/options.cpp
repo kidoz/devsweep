@@ -25,6 +25,7 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
     if (o.command != "scan" && o.command != "clean" && o.command != "monitor" &&
         o.command != "preview" && o.command != "history")
         throw std::runtime_error("Unknown command");
+    const auto previous = r.settings;
     bool persist = false;
     std::optional<Bytes> target;
     while (i < argc) {
@@ -48,6 +49,11 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
         else if (arg == "--days") {
             o.policy.days = number();
             o.old_only = true;
+        } else if (arg == "--monitor-seconds") {
+            r.settings.monitor_interval = std::chrono::seconds(number());
+            if (!Settings::valid_interval(r.settings.monitor_interval))
+                throw std::runtime_error("Monitor interval must be 5 to 86400 seconds");
+            persist = true;
         } else if (arg == "--timeout-ms") {
             r.timeout = std::chrono::milliseconds(number());
         } else if (arg == "--select")
@@ -74,7 +80,7 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
         auto v = resources.volume(path);
         if (target) r.settings.targets[v.id] = *target;
     }
-    if (persist) store.save_settings(r.settings);
+    if (persist) store.save_settings({previous, r.settings});
     return o;
 }
 } // namespace devsweep
