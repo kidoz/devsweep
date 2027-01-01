@@ -6,10 +6,10 @@ See the [documentation](docs/README.md) and [changelog](CHANGELOG.md).
 
 ## Local release packages
 
-The local 0.5.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
+The local 0.6.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
 
 - **macOS** — Extract the ZIP and open `DevSweep/DevSweep.app`. Run the CLI from `DevSweep/DevSweep.app/Contents/MacOS/devsweep`. This local build is ad-hoc signed. Developer ID signing and notarization are still required for public distribution. Gatekeeper can block downloaded copies.
-- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.5.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
+- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.6.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
 
 Start with a project folder and inspect the results. Only enable Cargo metadata for projects you trust. Docker volumes are protected even when unattached. Read the cleanup rules below before confirming a plan.
 
@@ -45,7 +45,7 @@ Launch without arguments to enter an absolute folder path. Use the sidebar to op
 
 Filter the current results by type, path, owner or status. Matching ignores ASCII case. Filtering preserves items already in review. The storage bar shows used space for the displayed volume. Use **Next volume** to cycle between volumes. **History** plots available GiB for that volume in sample order, with up to 50 recent samples across all volumes. The details pane lists the measurements and up to 50 recent receipts. Select a category to return to the table.
 
-The dashboard watches project roots with FSEvents on macOS and inotify on Linux. It waits for two quiet seconds and at least 30 seconds between scan starts. It defers refresh while you inspect a row, have review items, view history or use a dialog. Project-only scans with active watches reconcile every six hours. External providers or unavailable watches retain a 30-minute interval. Linux falls back to timed refresh if it cannot watch the tree within 8,192 directories or the OS watch limit. A filesystem event can trigger inventory only. Use **Scan** to refresh immediately.
+The dashboard watches project roots with FSEvents on macOS and inotify on Linux. It waits for two quiet seconds and at least 30 seconds between scan starts. It defers refresh while you inspect a row, have review items, view history or use a dialog. For multiple project roots with built-in detection, an automatic refresh scans the roots that changed and reuses results for the others. Manual scans, Lua rules, external providers, lost events and changes to root identities require a full walk. Project-only scans with active watches reconcile every six hours. External providers or unavailable watches retain a 30-minute interval. Linux falls back to timed refresh if it cannot watch the tree within 8,192 directories or the OS watch limit. A filesystem event can trigger inventory only. Use **Scan** to refresh immediately.
 
 ## Project layout
 
@@ -101,6 +101,11 @@ devsweep rules validate docs/examples/rules/*.lua --json
 devsweep plugins validate docs/examples/plugins/site.lua
 devsweep scan ROOT --rules docs/examples/plugins/site.lua --plugin-option site.folder=dist
 devsweep plugins list --json
+devsweep plugins init demo ./demo.lua
+devsweep plugins catalog docs/examples/packages --json
+devsweep plugins install docs/examples/packages/static.lua
+devsweep scan ROOT --user-rules --profile-plugins --json
+devsweep plugins uninstall static
 devsweep scan ROOT --rules docs/examples/rules/nextjs.lua --rules docs/examples/rules/vite.lua
 devsweep scan ROOT --user-rules --json
 devsweep monitor ROOT [ROOT ...] --json
@@ -112,7 +117,9 @@ devsweep clean ROOT --trust-cargo --select /absolute/path/to/target/debug
 
 Replace `ROOT` with a directory containing the projects. Repeat `--select` for several items and use the physical path or full image ID shown in the inventory. Use `--caches` or `--docker` on the preview and clean commands to include those providers. Tool calls time out after 10 seconds by default. Override with `--timeout-ms N`.
 
-Lua rules are opt-in. Repeat `--rules FILE` for individual scripts or use `--user-rules` for reviewed scripts in `~/.devsweep/rules/`. Use `devsweep plugins disable FILE.lua` or `devsweep plugins enable FILE.lua` to change collection membership. Run `devsweep rules validate` to check enabled files without scanning projects. In the desktop, open **Rules**, select files, then use **Validate selected** and **Apply**. See the [rule guide and examples](docs/how-to/inventory-rules.md) and [Lua API v2](docs/reference/lua-plugins.md) for plugin metadata, configuration, classification, scores and self-tests.
+The [plugin SDK and package guide](docs/reference/lua-plugins.md) covers local installation, exact version dependencies, summaries and recommendations. The desktop reloads selected scripts after edits. Use **Profile plugin calls** to measure detection time and peak Lua heap usage.
+
+Lua rules are opt-in. Repeat `--rules FILE` for individual scripts or use `--user-rules` for installed packages and reviewed scripts in `~/.devsweep/rules/`. Use `devsweep plugins disable FILE.lua` or `devsweep plugins enable FILE.lua` to change collection membership. Run `devsweep rules validate` to check enabled files without scanning projects. In the desktop, open **Rules**, select files, then use **Validate selected** and **Apply**. See the [rule guide and examples](docs/how-to/inventory-rules.md) and [Lua API v2](docs/reference/lua-plugins.md) for plugin metadata, configuration, classification, scores and self-tests.
 
 `preview` cannot authorize a later invocation. `clean` scans again, shows the plan and requires its exact confirmation phrase in an interactive terminal. Plans expire after five minutes. Stop builds and other writers first. Cleanup is irreversible. DevSweep rechecks identity, contents, pins and tool scope under a per-user lock, but another program could start writing after the checks. An interrupted or failed tool may have removed some data. Inspect the receipt and renewed inventory before retrying. Ctrl+C requests cancellation.
 
@@ -170,7 +177,7 @@ meson test -C out/release-build --print-errorlogs
 python3 packaging/package.py out/release-build out/release
 ~~~
 
-Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.5.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
+Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.6.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
 
 ### Prepare a new version
 

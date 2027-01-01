@@ -16,7 +16,7 @@ The monitoring interval is stored in settings. The default is 300 seconds. `--mo
 
 ## Plugins
 
-[Lua rules and plugins](lua-plugins.md) live in `~/.devsweep/rules/`. Disabled filenames apply only to collection loading. Settings never store script contents or parameter overrides. Keep a backup before downgrading, including any disabled filenames for files you have since moved or removed.
+[Lua rules and plugins](lua-plugins.md) live in `~/.devsweep/rules/`. Managed packages and hidden uninstall backups live in ~/.devsweep/plugins/. The optional local catalog lives in ~/.devsweep/catalog/. Disabled filenames apply only to collection loading. Settings never store script contents or parameter overrides. Keep a backup before downgrading, including any disabled filenames for files you have since moved or removed.
 
 ## History
 

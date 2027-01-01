@@ -1,6 +1,6 @@
 # Write and validate Lua inventory rules
 
-DevSweep 0.5.0 can report project output folders that its built-in detectors do not recognize. A rule can label a directory for inspection. Only DevSweep measures it, assigns ownership and decides which native operations are available. Custom findings have no cleanup action or recovery estimate.
+DevSweep 0.6.0 can report project output folders that its built-in detectors do not recognize. A rule can label a directory for inspection. Only DevSweep measures it, assigns ownership and decides which native operations are available. Custom findings have no cleanup action or recovery estimate.
 
 For named providers, typed parameters, classification, scores and automated tests, see [Lua inventory plugins](../reference/lua-plugins.md).
 
@@ -59,9 +59,9 @@ devsweep rules validate
 devsweep scan "$project" --user-rules
 ~~~
 
-The directory must be real. DevSweep lists only visible, regular `.lua` files directly inside it, skipping links and subdirectories. Project files never enable themselves. Use up to 16 distinct paths. Explicit files run in argument order, followed by enabled user files in filename order when requested. The first matching detector supplies the label. An empty or oversized user collection produces an error when requested from the CLI.
+The collection also includes [installed Lua packages](../reference/lua-plugins.md). Each directory must be real. DevSweep lists only visible, regular `.lua` files directly inside it, skipping links and subdirectories. Project files never enable themselves. Use up to 16 distinct paths. Explicit files run in argument order, followed by enabled user files in filename order when requested. The first matching detector supplies the label. An empty or oversized user collection produces an error when requested from the CLI.
 
-In the desktop, open **Rules** to list command-line files and the current collection. Opening the list does not execute scripts. Check the desired files and choose **Validate selected** for per-file diagnostics. The optional **Save user file selection for --user-rules** checkbox persists which directory files are enabled. **Apply** uses the selection for this window and rescans the current project. Clear all checks and apply to disable scripts. **Cancel** leaves the selection unchanged. Reopen **Rules** to see newly added files.
+In the desktop, open **Rules** to list command-line files and the current collection. Opening the list does not execute scripts. Check the desired files and choose **Validate selected** for per-file diagnostics. The optional **Save user file selection for --user-rules** checkbox persists which directory files are enabled. **Apply** uses the selection for this window and rescans the current project. Clear all checks and apply to disable scripts. **Cancel** leaves the selection unchanged. The desktop rescans saved changes to selected scripts when idle. Reopen **Rules** to see newly added files.
 
 Each scan reads each selected file once, including rescans and the inventory phase of `preview` and `clean`. Monitoring and history do not run rules.
 
