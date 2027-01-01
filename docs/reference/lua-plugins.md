@@ -166,7 +166,7 @@ Return a nonempty `summary` and optionally a `recommendation`. Each value accept
 
 API v1 rules and API v2 plugins can add `incremental = true` to the returned table. Use it only when each detection depends entirely on its directory name, marker sets and configured parameters. Detectors that count previous calls or retain state between calls must omit the field or set it to `false`. See the [site example](../examples/plugins/site.lua).
 
-When every active detector opts in, automatic desktop refreshes can reuse unchanged subdirectories. Marker changes invalidate the parent and its dependent children. Script edits, selection changes and parameter changes force fresh detection. The scanner rebuilds report totals from all findings, including reused ones. Profiling counts only calls actually made. Manual scans always evaluate the full tree.
+When every active detector opts in, automatic desktop refreshes can reuse unchanged subdirectories. Marker changes invalidate the parent and its dependent children. Script edits, selection changes and parameter changes force fresh detection. The scanner rebuilds report totals from all findings, including reused ones. The desktop caches up to 4,096 decisions across roots and rules, bounded by the directory cache setting. Keys include the directory name and the file and directory marker sets for both the current directory and its parent. Matches and misses can both be reused. A refresh with all inputs cached can skip creating the detection interpreter. Reports still run in a fresh interpreter. Profiling counts only calls actually made. Manual scans always evaluate the full tree. The decision cache stays in memory and expires when the window closes.
 
 ## Test a plugin
 

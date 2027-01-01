@@ -25,6 +25,10 @@ History is stored in the SQLite database `~/.devsweep/history.db`. Upgrading fro
 
 The desktop keeps a reference to the latest successful built-in scan for each single project root in `inventory_cache`. Preview reads check the canonical root, device and directory identity and use the existing history rows for paths, kinds and allocated bytes. The preview expires with history after 30 days. It is skipped when more than 4,096 findings or the configured directory limit would be needed, or if the database is unavailable. Set `--scan-cache-dirs 0` to turn off this preview.
 
+The desktop keeps a SQLite connection open between indexed scans. On recognized local filesystems it enables write-ahead logging (WAL) with full synchronization. A `history.db-wal` file may contain committed records, so use SQLite's backup facilities or close DevSweep before copying the database. Cleanup receipts use independent transactions. The warm writer checks permissions and space on each scan and runs history retention at startup and hourly during use.
+
+For Node projects the optional `node_cache` stores up to 4,096 paths, file identity and timestamp metadata, and two flags for workspaces and local dependencies. It stores no manifest text. During startup DevSweep reopens each package.json without following a final symlink and checks device, inode, size, modification time and change time before reusing those flags. Missing entries, second-only timestamps or mismatches cause a fresh read. Flags expire after 30 days. Setting `--scan-cache-dirs 0` disables this reuse as well.
+
 Changes can occur while DevSweep is closed. Every startup runs a fresh walk. Cached rows have no cleanup actions, and the scan never uses their sizes to verify current files.
 
 ## Uninstall behavior
