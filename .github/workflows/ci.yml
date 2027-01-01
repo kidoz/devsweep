@@ -1,0 +1,79 @@
+name: DevSweep
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config
+          python3 -m venv "$RUNNER_TEMP/meson"
+          "$RUNNER_TEMP/meson/bin/pip" install meson
+          echo "$RUNNER_TEMP/meson/bin" >> "$GITHUB_PATH"
+      - run: |
+          meson subprojects download json-c sqlite3
+          meson setup out --wrap-mode=nodownload -Ddesktop=disabled -Dhistory=enabled
+          meson compile -C out
+          meson test -C out --print-errorlogs
+          meson setup minimal --wrap-mode=nodownload -Ddesktop=disabled -Dhistory=disabled
+          meson test -C minimal --print-errorlogs
+
+  desktop:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "26.0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install meson ninja pkgconf
+      - name: Configure wrapped dependencies and verify the SDK consumer
+        run: |
+          meson subprojects download json-c sqlite3 nodalkit
+          meson setup out --buildtype=release --wrap-mode=nodownload -Ddesktop=enabled -Dhistory=enabled
+          PKG_CONFIG_PATH="$PWD/out/meson-uninstalled" pkg-config --exact-version=0.9.0 nodalkit-uninstalled
+          meson test -C out 'sdk consumer' --print-errorlogs
+      - run: |
+          meson compile -C out
+          meson test -C out --print-errorlogs
+          python3 packaging/package.py out out/release
+          ditto -x -k out/release/*.zip "$RUNNER_TEMP/extracted"
+          app="$RUNNER_TEMP/extracted/DevSweep/DevSweep.app"
+          codesign --verify --deep --strict "$app"
+          python3 tests/inventory.py "$app/Contents/MacOS/devsweep"
+
+  wayland:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential python3-venv ninja-build pkg-config \
+            libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libfreetype-dev \
+            libfontconfig1-dev libharfbuzz-dev libglib2.0-dev weston fonts-dejavu-core git cargo \
+            ca-certificates dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0 patchelf desktop-file-utils
+          python3 -m venv /opt/build
+          /opt/build/bin/pip install meson==1.13.1
+      - uses: actions/checkout@v4
+      - name: Build, test and package as an unprivileged user
+        run: |
+          useradd -m tester
+          mkdir /work
+          cp -R src assets tests packaging meson.build meson.options subprojects README.md /work/
+          chown -R tester:tester /work
+          cd /work
+          runuser -u tester -- env PATH="/opt/build/bin:$PATH" sh -e <<'EOF'
+          export XDG_RUNTIME_DIR=$(mktemp -d) WAYLAND_DISPLAY=devsweep
+          weston -B headless --socket=devsweep --idle-time=0 &
+          trap 'kill "$!"' EXIT
+          meson subprojects download json-c sqlite3 nodalkit
+          meson setup build --buildtype=release --wrap-mode=nodownload -Ddesktop=enabled -Dhistory=enabled -Dnodalkit:vulkan=disabled
+          meson compile -C build
+          meson test -C build --print-errorlogs
+          python3 packaging/package.py build artifacts
+          dpkg-deb -x artifacts/*.deb extracted
+          python3 tests/inventory.py extracted/usr/bin/devsweep
+          dbus-run-session -- /usr/bin/python3 tests/atspi.py extracted/usr/bin/devsweep-desktop
+          EOF
