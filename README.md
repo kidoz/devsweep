@@ -2,12 +2,14 @@
 
 DevSweep ranks developer storage by volume, shows the gap to a free-space target, and previews scoped cleanup. The CLI and NodalKit desktop share one C++20 session implementation.
 
+See the [documentation](docs/README.md) and [changelog](CHANGELOG.md).
+
 ## Local release packages
 
-The local 0.3.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
+The local 0.3.1 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
 
 - **macOS** — Extract the ZIP and open `DevSweep/DevSweep.app`. Run the CLI from `DevSweep/DevSweep.app/Contents/MacOS/devsweep`. This local build is ad-hoc signed. Developer ID signing and notarization are still required for public distribution. Gatekeeper can block downloaded copies.
-- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.3.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
+- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.3.1_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
 
 Start with a project folder and inspect the results. Only enable Cargo metadata for projects you trust. Docker volumes are protected even when unattached. Read the cleanup rules below before confirming a plan.
 
@@ -61,7 +63,7 @@ Keep new detectors inventory-only until their cleanup scope and revalidation rul
 
 ### Dependency injection
 
-[Application](src/app/application.cpp) is the composition root. The CLI creates one per invocation and the desktop creates one per window. It owns the native adapters, registry, services, store and session. The desktop controller borrows the session and stores. Stop and join its workers before destroying the application.
+[Application](src/app/application.cpp) is the composition root. The CLI creates one per invocation and the desktop creates one per window. It owns the native adapters, registry, services, store and session. The desktop controller receives a `DashboardServices` bundle with the session, stores, diagnostics writer, change source factory, monotonic clock and dialog presenter. A window owns its change source. Diagnostics serialize writes across threads and can use a separate stream and clock in tests. Stop and join its workers before destroying the application.
 
 | Consumer | Dependencies |
 |---|---|
@@ -95,6 +97,7 @@ devsweep scan ROOT --target-gib 50 --pin ROOT/active
 devsweep scan ROOT --unpin ROOT/active --caches --docker --temp
 devsweep scan ROOT --json --log-json
 devsweep monitor ROOT [ROOT ...] --json
+devsweep scan ROOT --monitor-seconds 300
 devsweep history --json
 devsweep preview ROOT --trust-cargo --select /absolute/path/to/target/debug
 devsweep clean ROOT --trust-cargo --select /absolute/path/to/target/debug
@@ -131,7 +134,7 @@ A plain project scan invokes no project tools. Providers use executables found i
 
 **Reading results.** Allocated bytes count regular file blocks once per finding. Logical bytes count file lengths. Nested matches fold into their outer match. Recovery estimates exclude unaccounted hard links and known retained content. Shared blocks, snapshots, open handles and concurrent activity affect actual free space. The walker skips VCS internals, descendant links and other volumes. Cycles, depths beyond 256 directories and read errors reduce coverage and block cleanup. Interrupted scans preserve the previous results for display.
 
-**Local state.** Private `~/.devsweep/settings` holds versioned pins and volume targets. The default target is 50 GiB. While open, the dashboard and the CLI monitor sample every five minutes and alert once below 10% or 20 GiB. Both limits must recover with a margin of two percentage points and 2 GiB to re-arm. Monitoring never cleans. SQLite stores summary paths, samples and receipts in `~/.devsweep/history.db` for 30 days with an 8,192-page cap. Below 128 MiB of free space on the state volume or if journal writes fail, inventory remains available. Cleanup needs a writable journal. Build with `-Dhistory=disabled` for inventory only.
+**Local state.** Private `~/.devsweep/settings` holds versioned pins and volume targets. The default target is 50 GiB. The dashboard and CLI monitor sample every five minutes by default. Set the persistent interval with `--monitor-seconds N` from 5 through 86400 seconds. The application reads version 1 settings and upgrades them on the next explicit save. Both monitors alert once below 10% or 20 GiB. Both limits must recover with a margin of two percentage points and 2 GiB to re-arm. Monitoring never cleans. SQLite stores summary paths, samples and receipts in `~/.devsweep/history.db` for 30 days with an 8,192-page cap. Below 128 MiB of free space on the state volume or if journal writes fail, inventory remains available. Cleanup needs a writable journal. Build with `-Dhistory=disabled` for inventory only.
 
 **Exit status.** Zero indicates success. One indicates partial coverage, interruption, cancellation or an unsuccessful operation. Two indicates invalid usage, a root error or a blocked request. Provider availability is shown separately.
 
@@ -157,4 +160,20 @@ meson test -C out/release-build --print-errorlogs
 python3 packaging/package.py out/release-build out/release
 ~~~
 
-Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.3.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory and workflow scripts against the packaged CLI. After collecting all three packages, run `shasum -a 256 *.zip *.deb > SHA256SUMS` in their directory.
+Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.3.1_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory and workflow scripts against the packaged CLI.
+
+### Prepare a new version
+
+Run the following command once at the start of the next release. Use `minor` or `major` for larger changes and repeat `--note` for each user-facing change. Review the resulting Meson version, README and changelog, then rebuild and test each target.
+
+~~~sh
+python3 packaging/release.py bump patch --note "Describe the user-visible fix"
+~~~
+
+Collect exactly one macOS ZIP and both Debian packages in a fresh directory. On macOS or Linux with Python 3.9+ and `ar`, assemble release notes and checksums, then verify the set. Existing manifests must match. These commands do not commit, tag or publish.
+
+~~~sh
+python3 packaging/release.py assemble out/release
+python3 packaging/release.py verify out/release
+(cd out/release && shasum -a 256 -c SHA256SUMS)
+~~~
