@@ -1,5 +1,18 @@
 # DevSweep changes
 
+## 0.9.0
+
+- Wake the CLI interrupt watcher immediately when a scan finishes.
+- Adjust Linux metadata workers to CPU and I/O pressure and reduce memory use for repeated Lua decisions.
+- Reuse eligible Node directory measurements after verified macOS event replay and fall back to a live walk when coverage is uncertain.
+- Update SQLite indexes only when records change or need renewal.
+
+## 0.8.0
+
+- Show cached inventory while a live scan runs and reuse unchanged directories during watched refreshes.
+- Add adaptive pacing, background priority, memory and worker controls, and scan performance measurements.
+- Cache incremental Lua results and report detector support during validation. Update the seven local example packages to 1.1.0.
+
 ## 0.7.0
 
 - Manage local Lua plugins in the desktop, update or roll back packages and save typed plugin settings.
