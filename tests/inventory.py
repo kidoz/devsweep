@@ -1,0 +1,89 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+cli = Path(sys.argv.pop(1)).absolute()
+
+
+class Inventory(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        os.environ["HOME"] = str(self.root)
+
+    def file(self, name, size=0):
+        p = self.root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b'x' * size)
+        return p
+
+    def scan(self):
+        return subprocess.check_output([cli, 'scan', self.root], text=True)
+
+    def test_rust(self):
+        self.file('app/Cargo.toml')
+        for profile in ('debug', 'release'):
+            self.file(f'app/target/{profile}/.fingerprint/hash')
+            self.file(f'app/target/{profile}/deps/lib', 8192)
+        self.file('other/target/debug/.fingerprint/hash')
+        self.file('other/target/debug/deps/lib')
+        self.file('third/Cargo.toml')
+        self.file('third/target/debug/notes')
+        result = self.scan()
+        self.assertIn('2 matches.', result)
+        self.assertIn('app/target/debug', result)
+        self.assertIn('app/target/release', result)
+
+    def test_cargo_build_layout(self):
+        self.file('Cargo.toml')
+        self.file('target/debug/.cargo-lock')
+        self.file('target/debug/build/app/hash/fingerprint/invoked.timestamp')
+        self.file('target/debug/incremental/object')
+        self.file('target/release/build/notes')
+        self.file('target/release/incremental/notes')
+        result = self.scan()
+        self.assertIn('1 matches.', result)
+        self.assertIn('target/debug', result)
+        self.assertNotIn('target/release', result)
+
+    def test_ownership_and_order(self):
+        self.file('dot/app.csproj')
+        self.file('dot/obj/project.assets.json', 65536)
+        self.file('dot/bin/out', 32768)
+        self.file('buildDir/meson-info/intro-projectinfo.json')
+        self.file('buildDir/meson-private/coredata.dat')
+        self.file('out/CMakeCache.txt')
+        self.file('out/CMakeFiles/info')
+        self.file('bin/important')
+        self.file('.git/out/CMakeCache.txt')
+        self.file('.git/out/CMakeFiles/info')
+        result = self.scan()
+        self.assertIn('4 matches.', result)
+        self.assertIn('Meson', result)
+        self.assertIn('CMake', result)
+        self.assertLess(result.index('dot/obj'), result.index('dot/bin'))
+
+    def test_links_and_nested_outputs(self):
+        self.file('web/package.json')
+        self.file('web/node_modules/library/package.json')
+        f = self.file('web/node_modules/library/node_modules/sub/lib', 8192)
+        os.link(f, f.with_name('copy'))
+        (self.root / 'web/node_modules/loop').symlink_to(self.root)
+        (self.root / 'alias').symlink_to(self.root / 'web')
+        result = self.scan()
+        self.assertIn('1 matches.', result)
+        self.assertIn('8.0 KiB  Node', result)
+        self.assertIn('Skipped links: 2', result)
+        self.assertEqual(f.read_bytes(), b'x' * 8192)
+
+    def test_invalid_input(self):
+        for args in (['clean', self.root], ['scan', self.root / 'missing']):
+            proc = subprocess.run([cli, *args], check=False, capture_output=True)
+            self.assertEqual(proc.returncode, 2)
+
+
+unittest.main()

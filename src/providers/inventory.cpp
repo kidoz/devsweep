@@ -1,0 +1,347 @@
+#include "inventory.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <memory>
+#ifdef __linux__
+#include <linux/stat.h>
+#endif
+#include <set>
+#include <sstream>
+#include <string_view>
+#include <sys/stat.h>
+#include <system_error>
+#include <unistd.h>
+
+namespace devsweep {
+namespace fs = std::filesystem;
+namespace {
+struct CloseDirectory {
+    void operator()(DIR* dir) const { closedir(dir); }
+};
+using Directory = std::unique_ptr<DIR, CloseDirectory>;
+
+Directory open_directory(int parent, const char* name) {
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open directory");
+    Directory result(fdopendir(fd));
+    if (!result) {
+        const int error = errno;
+        close(fd);
+        throw std::system_error(error, std::generic_category(), "read directory");
+    }
+    return result;
+}
+
+struct Markers {
+    bool cargo = false, node = false, dotnet = false;
+    bool cargo_lock = false, build = false, incremental = false;
+    bool fingerprint = false, deps = false, meson_info = false, meson_private = false;
+    bool cmake_cache = false, cmake_files = false;
+
+    bool config = false, source = false;
+    std::string manager, project;
+    void file(std::string_view name) {
+        if (name == "yarn.lock" || name == "pnpm-lock.yaml" || name == "package-lock.json" ||
+            name == "bun.lock" || name == "npm-shrinkwrap.json")
+            manager = name;
+        if (name.ends_with(".csproj") || name.ends_with(".fsproj") || name.ends_with(".vbproj"))
+            project = name;
+        source |= name == "CMakeLists.txt" || name == "meson.build";
+        config |= name == "project.assets.json";
+        cargo |= name == "Cargo.toml";
+        cargo_lock |= name == ".cargo-lock";
+        node |= name == "package.json";
+        dotnet |= name.ends_with(".csproj") || name.ends_with(".fsproj") || name.ends_with(".vbproj");
+        cmake_cache |= name == "CMakeCache.txt";
+    }
+
+    void directory(std::string_view name) {
+        config |= name == "Debug" || name == "Release";
+        fingerprint |= name == ".fingerprint";
+        build |= name == "build";
+        incremental |= name == "incremental";
+        deps |= name == "deps";
+        meson_info |= name == "meson-info";
+        meson_private |= name == "meson-private";
+        cmake_files |= name == "CMakeFiles";
+    }
+
+    std::string classify(const fs::path& path, const Markers& parent, bool in_target) const {
+        const auto name = path.filename();
+        const bool cargo_layout = (fingerprint && deps) || (cargo_lock && build && incremental);
+        if (in_target && (name == "debug" || name == "release") && cargo_layout) return "Cargo";
+        if (parent.node && name == "node_modules") return "Node";
+        if (parent.dotnet && (name == "bin" || name == "obj")) return ".NET";
+        if (meson_info && meson_private) return "Meson";
+        if (cmake_cache && cmake_files) return "CMake";
+        return {};
+    }
+};
+
+std::string prefix(const fs::path& file) {
+    // Limit detector reads and never follow a marker replaced with a link.
+    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return {};
+    struct stat st{};
+    std::string data(65536, '\0');
+    ssize_t n = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? read(fd, data.data(), data.size()) : 0;
+    close(fd);
+    data.resize(n > 0 ? n : 0);
+    return data;
+}
+void describe(Finding& row, const Markers& self, const Markers& parent, fs::path cargo) {
+    auto owner = row.path.parent_path();
+    row.consequence = "Inspect mixed content. Native clean may run project code.";
+    if (row.kind == "Cargo") {
+        owner = cargo;
+        row.evidence = "Cargo.toml and profile markers";
+        row.consequence = "Recompile development builds. A trusted idle workspace is required.";
+    } else if (row.kind == "Node") {
+        auto manifest = prefix(owner / "package.json");
+        row.evidence =
+            "package.json • " + (parent.manager.empty() ? "unknown restore path" : parent.manager);
+        if (manifest.find("workspaces") != std::string::npos) row.evidence += " • workspace";
+        if (manifest.find("file:") != std::string::npos || manifest.find("link:") != std::string::npos ||
+            manifest.find("workspace:") != std::string::npos)
+            row.evidence += " • local dependencies";
+        row.consequence = "Edited or linked dependencies may be irreplaceable.";
+    } else if (row.kind == ".NET") {
+        row.evidence =
+            parent.project + (self.config ? " • generated configuration" : " • ambiguous output");
+        row.consequence = "Rebuild and restore may require network access.";
+    } else {
+        row.evidence =
+            row.kind == "Meson" ? "meson-info and meson-private" : "CMake cache and generated files";
+        std::string source;
+        if (row.kind == "CMake") {
+            std::istringstream lines(prefix(row.path / "CMakeCache.txt"));
+            std::string key = "CMAKE_HOME_DIRECTORY:INTERNAL=";
+            for (std::string line; std::getline(lines, line);)
+                if (line.starts_with(key)) source = line.substr(key.size());
+        } else {
+            auto text = prefix(row.path / "meson-info/meson-info.json");
+            auto key = text.find("\"source\"");
+            if (key != std::string::npos) {
+                auto start = text.find('"', key + 8);
+                if (start != std::string::npos)
+                    source = text.substr(start + 1, text.find('"', start + 1) - start - 1);
+            }
+        }
+        if (fs::path(source).is_absolute()) owner = source;
+        row.evidence += self.source || owner == row.path ? " • in-source"
+                        : source.empty()                 ? " • unknown source"
+                                                         : " • out-of-tree";
+    }
+    row.owners = {owner};
+}
+
+// Fingerprints cover names and metadata, including directory changes. Execution
+// additionally compares the provider's exact scope and physical identities.
+void record(Finding& row, const struct stat& st, std::string_view name, bool in_scope = true) {
+#ifdef __APPLE__
+    auto time = st.st_mtimespec, change = st.st_ctimespec;
+#else
+    auto time = st.st_mtim, change = st.st_ctim;
+#endif
+    row.latest = std::max(row.latest, st.st_mtime);
+    auto h = std::hash<std::string_view>{}(name);
+    for (auto x : {Bytes(st.st_ino), Bytes(st.st_size), Bytes(st.st_nlink), Bytes(st.st_mode),
+                   Bytes(time.tv_sec), Bytes(time.tv_nsec), Bytes(change.tv_sec), Bytes(change.tv_nsec)})
+        h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    row.fingerprint += h;
+    ++row.entries;
+    if (st.st_uid != geteuid()) row.unsafe = true;
+    if (!S_ISREG(st.st_mode)) return;
+    Bytes blocks = Bytes(st.st_blocks) * 512;
+    if (st.st_nlink > 1) {
+        auto [it, first] = row.links.try_emplace(st.st_ino);
+        auto& link = it->second;
+        link.total = st.st_nlink;
+        link.blocks = blocks;
+        if (in_scope) ++link.count;
+        if (!first) return;
+    } else if (in_scope)
+        row.recovery += blocks;
+    row.allocated += blocks;
+    row.logical += st.st_size;
+}
+bool different_mount(int parent, int child) {
+#if defined(__linux__) && defined(STATX_MNT_ID)
+    struct statx a{}, b{};
+    if (statx(parent, "", AT_EMPTY_PATH, STATX_MNT_ID, &a) == 0 &&
+        statx(child, "", AT_EMPTY_PATH, STATX_MNT_ID, &b) == 0)
+        return a.stx_mnt_id != b.stx_mnt_id;
+#else
+    (void)parent;
+    (void)child;
+#endif
+    return false;
+}
+struct Walker {
+    Inventory result;
+    DirectoryId root;
+    std::set<ino_t> ancestors;
+    std::stop_token stop;
+    Progress progress;
+    const std::set<fs::path>& excluded;
+    bool force, go_build;
+
+    // go clean -cache preserves e.g. README and the trim timestamp.
+    bool in_scope(std::string_view name, bool root_level) const {
+        return !go_build || !root_level || name == "log.txt" ||
+               (name.size() == 2 &&
+                name.find_first_not_of("0123456789abcdef") == std::string_view::npos);
+    }
+
+    void error(const fs::path& path) {
+        ++result.errors;
+        if (result.issues.size() < 32)
+            result.issues.push_back("Cannot fully inspect " + display(path.string()));
+    }
+    void walk(DIR* dir, const fs::path& path, const Markers& parent, fs::path cargo, Finding* active,
+              bool included = true) {
+        auto before = result.errors, skipped = result.links_skipped;
+        int fd = dirfd(dir);
+        struct stat here{};
+        if (fd < 0 || fstat(fd, &here) != 0) {
+            error(path);
+            return;
+        }
+        Markers markers;
+        std::vector<std::string> children;
+        Finding local;
+        auto& row = active ? *active : local;
+        if (!active) record(local, here, ".");
+        while (!stop.stop_requested()) {
+            errno = 0;
+            auto entry = readdir(dir);
+            if (!entry) {
+                if (errno) error(path);
+                break;
+            }
+            std::string_view name(entry->d_name);
+            if (name == "." || name == "..") continue;
+            if (++result.entries % 256 == 0 && progress) progress(result.entries);
+            if (name == ".git" || name == ".hg" || name == ".svn") {
+                row.unsafe = true;
+                continue;
+            }
+            struct stat st{};
+            if (fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                error(path / entry->d_name);
+            } else if (S_ISLNK(st.st_mode)) {
+                ++result.links_skipped;
+                row.unsafe = true;
+            } else if (VolumeId(st.st_dev) != root.volume) {
+                ++result.mounts_skipped;
+                row.unsafe = true;
+            } else if (S_ISDIR(st.st_mode)) {
+                if (excluded.contains(path / entry->d_name)) {
+                    row.unsafe = true;
+                    continue;
+                }
+                children.emplace_back(name);
+                if (!active) markers.directory(name);
+                record(row, st, name, included && in_scope(name, !active));
+            } else if (S_ISREG(st.st_mode)) {
+                if (!active) markers.file(name);
+                if (force && (name == "Cargo.toml" || name == "CMakeLists.txt" ||
+                              name == "meson.build" || name.ends_with(".csproj") ||
+                              name.ends_with(".fsproj") || name.ends_with(".vbproj")))
+                    row.unsafe = true;
+                record(row, st, name, included && in_scope(name, !active));
+            } else
+                row.unsafe = true;
+        }
+        if (stop.stop_requested()) return;
+        if (!active) {
+            if (markers.cargo) result.manifests.push_back(path);
+            local.kind = force ? "Measured" : markers.classify(path, parent, !cargo.empty());
+            if (!local.kind.empty()) {
+                local.path = path;
+                local.id = DirectoryId{root.root, path.lexically_relative(root.root), root.volume,
+                                       here.st_ino, root.root_inode};
+                if (!force) describe(local, markers, parent, cargo);
+                active = &local;
+            }
+        }
+        fs::path next;
+        if (parent.cargo && path.filename() == "target")
+            next = path.parent_path();
+        else if (!cargo.empty() && path.parent_path().filename() == "target" &&
+                 path.filename().string().find('-') != std::string::npos)
+            next = cargo;
+        for (auto& child : children) {
+            if (stop.stop_requested()) return;
+            try {
+                auto sub = open_directory(fd, child.c_str());
+                struct stat st{};
+                auto child_fd = dirfd(sub.get());
+                if (child_fd < 0 || fstat(child_fd, &st) != 0)
+                    error(path / child);
+                else if (VolumeId(st.st_dev) != root.volume || different_mount(fd, child_fd)) {
+                    ++result.mounts_skipped;
+                    row.unsafe = true;
+                } else if (ancestors.size() >= 256 || !ancestors.insert(st.st_ino).second)
+                    error(path / child);
+                else {
+                    walk(sub.get(), path / child, markers, next, active,
+                         included && in_scope(child, path == root.root));
+                    ancestors.erase(st.st_ino);
+                }
+            } catch (const std::system_error&) {
+                error(path / child);
+            }
+        }
+        if (active == &local) {
+            local.partial = result.errors != before;
+            for (auto& [inode, link] : local.links)
+                if (link.count == link.total) local.recovery += link.blocks;
+            if (result.links_skipped > skipped) local.evidence += " • links skipped";
+            result.rows.push_back(std::move(local));
+        }
+    }
+};
+Inventory collect(const fs::path& root, std::stop_token stop, Progress progress,
+                  const std::set<fs::path>& excluded, bool force, bool go_build = false) {
+    auto resolved = fs::canonical(root);
+    auto dir = open_directory(AT_FDCWD, resolved.c_str());
+    auto id = identify(resolved, resolved);
+    struct stat opened{};
+    auto fd = dirfd(dir.get());
+    if (fd < 0 || fstat(fd, &opened) || opened.st_ino != id.inode ||
+        VolumeId(opened.st_dev) != id.volume)
+        throw std::runtime_error("Root changed during scan");
+    Walker walker{{}, id, {id.inode}, stop, std::move(progress), excluded, force, go_build};
+    walker.walk(dir.get(), resolved, {}, {}, nullptr);
+    rank(walker.result);
+    return std::move(walker.result);
+}
+} // namespace
+DirectoryId identify(const fs::path& root, const fs::path& path) {
+    struct stat r{}, p{};
+    if (lstat(root.c_str(), &r) || lstat(path.c_str(), &p) || !S_ISDIR(r.st_mode) ||
+        !S_ISDIR(p.st_mode) || !within(path, root) || r.st_dev != p.st_dev)
+        throw std::runtime_error("Invalid directory identity: " + path.string());
+    return {root, path.lexically_relative(root), VolumeId(p.st_dev), p.st_ino, r.st_ino};
+}
+Volume sample(const fs::path& path, const Settings& settings) {
+    auto id = identify(path, path).volume;
+    auto space = fs::space(path);
+    return {id, path, space.available, space.capacity,
+            settings.targets.contains(id) ? settings.targets.at(id) : 50 * GiB};
+}
+Inventory scan(const fs::path& root, std::stop_token stop, Progress progress,
+               const std::set<fs::path>& excluded) {
+    return collect(root, stop, std::move(progress), excluded, false);
+}
+Finding measure(const fs::path& path, std::stop_token stop, Progress progress, bool go_build) {
+    auto result = collect(path, stop, std::move(progress), {}, true, go_build);
+    if (stop.stop_requested() || result.rows.empty())
+        throw std::runtime_error("Measurement interrupted");
+    return std::move(result.rows.front());
+}
+} // namespace devsweep
