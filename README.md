@@ -45,7 +45,11 @@ Launch without arguments to enter an absolute folder path. Use the sidebar to op
 
 Filter the current results by type, path, owner or status. Matching ignores ASCII case. Filtering preserves items already in review. The storage bar shows used space for the displayed volume. Use **Next volume** to cycle between volumes. **History** plots available GiB for that volume in sample order, with up to 50 recent samples across all volumes. The details pane lists the measurements and up to 50 recent receipts. Select a category to return to the table.
 
-The dashboard watches project roots with FSEvents on macOS and inotify on Linux. It waits for two quiet seconds and at least 30 seconds between scan starts. It defers refresh while you inspect a row, have review items, view history or use a dialog. For multiple project roots with built-in detection, an automatic refresh scans the roots that changed and reuses results for the others. Manual scans, Lua rules, external providers, lost events and changes to root identities require a full walk. Project-only scans with active watches reconcile every six hours. External providers or unavailable watches retain a 30-minute interval. Linux falls back to timed refresh if it cannot watch the tree within 8,192 directories or the OS watch limit. A filesystem event can trigger inventory only. Use **Scan** to refresh immediately.
+The dashboard watches project roots with FSEvents on macOS and inotify on Linux. It waits for two quiet seconds and at least 30 seconds between scan starts. It defers refresh while you inspect a row, have review items, view history or use a dialog. A filesystem event can trigger inventory only. Use **Scan** to refresh immediately.
+
+With built-in project detection, automatic refresh can reuse unchanged roots and subdirectories, even within a single large output like `node_modules`. DevSweep keeps a bounded set of directory summaries in memory. A changed project marker or lockfile also invalidates dependent siblings. Roots containing hard-linked files skip subdirectory caching to avoid double counting.
+
+Manual scans, Lua rules, external providers, lost events, more than 256 pending paths and changes to root identities require a full walk. Project-only scans with active watches reconcile every six hours. External providers or unavailable watches retain a 30-minute interval. Linux falls back to timed refresh if it cannot watch the tree within 8,192 directories or the OS watch limit.
 
 ## Project layout
 
@@ -94,6 +98,7 @@ Formatting covers `src/` and `tests/`. Run Meson setup before `just lint`. It ch
 
 ~~~sh
 devsweep scan ROOT [ROOT ...] [--progress] [--days 30]
+devsweep scan ROOT --scan-workers 1 --scan-rate 20000
 devsweep scan ROOT --target-gib 50 --pin ROOT/active
 devsweep scan ROOT --unpin ROOT/active --caches --docker --temp
 devsweep scan ROOT --json --log-json
@@ -116,6 +121,17 @@ devsweep clean ROOT --trust-cargo --select /absolute/path/to/target/debug
 ~~~
 
 Replace `ROOT` with a directory containing the projects. Repeat `--select` for several items and use the physical path or full image ID shown in the inventory. Use `--caches` or `--docker` on the preview and clean commands to include those providers. Tool calls time out after 10 seconds by default. Override with `--timeout-ms N`.
+
+Use these options with `devsweep scan` or when launching `devsweep-desktop`. They apply to the current invocation. To reduce activity on a single volume, set a scan rate. The worker count only affects scans across volumes.
+
+| Option | Default | Scope |
+|---|---|---|
+| `--scan-workers N` | 2 | Allow 1 or 2 concurrent volume workers, at most one per volume. |
+| `--scan-rate N` | 0 | Pace project and cache walks at up to 1,000,000 entries per second across workers. Zero disables pacing. Small batches can briefly exceed the requested rate. |
+| `--lua-memory-kib N` | 1024 | Limit each embedded Lua interpreter to 64–1024 KiB during scans. Exhausting the budget marks the scan incomplete. |
+| `--scan-cache-dirs N` | 4096 | Desktop only. Divide up to 65,536 directory summaries across roots. Zero disables subdirectory reuse. |
+
+These settings control traversal and Lua allocations. They do not impose process-wide CPU, RAM or disk bandwidth limits or throttle external tools.
 
 The [plugin SDK and package guide](docs/reference/lua-plugins.md) covers local installation, exact version dependencies, summaries and recommendations. The desktop reloads selected scripts after edits. Use **Profile plugin calls** to measure detection time and peak Lua heap usage.
 
