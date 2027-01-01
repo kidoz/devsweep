@@ -15,6 +15,19 @@ int main() try {
     require(mkdtemp(path) != nullptr);
     setenv("HOME", path, 1);
     Application application;
+    char program[] = "devsweep-desktop", cache[] = "--scan-cache-dirs", limit[] = "65536";
+    char* args[] = {program, cache, limit};
+    require(application.parse(1, args, true).request.limits.cache_dirs == 4096);
+    require(application.parse(3, args, true).request.limits.cache_dirs == 65536);
+    char excessive[] = "65537";
+    args[2] = excessive;
+    bool rejected = false;
+    try {
+        application.parse(3, args, true);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected);
     auto& s = application.session();
     ScanRequest req;
     req.roots = {path};
@@ -73,6 +86,74 @@ int main() try {
     require(!pinned->reused_roots && pinned->rows.front().pinned);
     require(s.scan_shared(multi, source.get_token(), {}, {b})->interrupted);
     require(&s.snapshot() == pinned.get() && !s.scan_shared(multi, {}, {}, {b})->reused_roots);
+    // A single watched root can contain several projects and large output trees.
+    // Compare each incremental result with an independent complete walk.
+    auto projects = fs::canonical(root) / "projects";
+    auto web = projects / "web", app = projects / "app";
+    auto modules = web / "node_modules";
+    for (const auto& dir : {web, app}) {
+        fs::create_directories(dir / "node_modules/left");
+        fs::create_directories(dir / "node_modules/right");
+        std::ofstream(dir / "package.json") << "{}";
+        std::ofstream(dir / "Cargo.toml") << "";
+        std::ofstream(dir / "node_modules/left/file") << "first";
+        std::ofstream(dir / "node_modules/right/file") << "second";
+    }
+    fs::create_directory_symlink(app, app / "node_modules/loop");
+    ScanRequest watched;
+    watched.roots = {projects};
+    watched.limits.cache_dirs = 32;
+    auto base = s.scan_shared(watched);
+    require(base->rows.size() == 2 && !base->reused_directories);
+    Application reference;
+    auto compare = [&](const fs::path& changed, bool expected_reuse) {
+        auto result = s.scan_shared(watched, {}, {}, {changed});
+        auto expected = reference.session().scan_shared(watched);
+        require(bool(result->reused_directories) == expected_reuse && !result->errors &&
+                result->entries == expected->entries && result->rows.size() == expected->rows.size() &&
+                result->links_skipped == expected->links_skipped &&
+                result->mounts_skipped == expected->mounts_skipped &&
+                std::set(result->manifests.begin(), result->manifests.end()) ==
+                    std::set(expected->manifests.begin(), expected->manifests.end()));
+        for (size_t i = 0; i < result->rows.size(); ++i) {
+            const auto& x = result->rows[i];
+            const auto& y = expected->rows[i];
+            require(x.id == y.id && x.logical == y.logical && x.allocated == y.allocated &&
+                    x.latest == y.latest && x.fingerprint == y.fingerprint && x.entries == y.entries &&
+                    x.unsafe == y.unsafe && x.recovery == y.recovery && x.evidence == y.evidence);
+        }
+        return result->reused_directories;
+    };
+    std::ofstream(modules / "left/file") << "new data";
+    // Both the other project and the untouched sibling inside node_modules.
+    require(compare(modules / "left/file", true) == 2);
+    fs::remove(modules / "right/file");
+    compare(modules / "right/file", true);
+    std::ofstream(web / "package.json") << R"({"workspaces":[]})";
+    compare(web / "package.json", true);
+    fs::remove(web / "package.json");
+    compare(web / "package.json", true);
+    std::ofstream(web / "package.json") << "{}";
+    compare(web / "package.json", true);
+    fs::create_hard_link(modules / "left/file", modules / "right/new-link");
+    compare(modules / "right/new-link", false);
+    fs::remove(modules / "right/new-link");
+    watched.limits.cache_dirs = 1;
+    auto bounded = s.scan_shared(watched);
+    require(bounded->summaries.at(projects).index->size() == 1);
+    watched.limits.cache_dirs = 0;
+    compare(modules / "left/file", false);
+    // Interrupt a deliberately slow scan while its rate limiter is sleeping.
+    auto slow = watched;
+    slow.limits.entries_per_second = 1;
+    std::stop_source cancel;
+    auto start_time = std::chrono::steady_clock::now();
+    std::jthread interrupt([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        cancel.request_stop();
+    });
+    require(s.scan_shared(slow, cancel.get_token())->interrupted);
+    require(std::chrono::steady_clock::now() - start_time < std::chrono::milliseconds(900));
     // The desktop worker's stack can be much smaller than the CLI main stack.
     auto deep = root / "deep";
     fs::create_directory(deep);
@@ -83,6 +164,7 @@ int main() try {
     fs::create_directories(leaf);
     ScanRequest nested;
     nested.roots = {deep};
+    nested.limits.cache_dirs = 4096;
     std::shared_ptr<const Snapshot> limited;
     std::jthread worker([&] { limited = s.scan_shared(nested); });
     worker.join();

@@ -8,7 +8,8 @@ struct RuleSource {
     std::string code;
     std::optional<PackageManifest> manifest;
     std::string error;
-    std::unique_ptr<InventoryRules> create(const RuleFactory&, const std::stop_token&) const;
+    std::unique_ptr<InventoryRules> create(const RuleFactory&, const std::stop_token&,
+                                           unsigned kib = 1024) const;
 };
 inline constexpr size_t max_rule_source = size_t{64} * 1024;
 std::optional<PackageManifest> read_manifest(std::string_view);

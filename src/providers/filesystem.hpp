@@ -15,9 +15,9 @@ class Filesystem {
     virtual DirectoryId identify(const fs::path& root, const fs::path& path) const = 0;
     virtual Bytes available(const fs::path&) const = 0;
     virtual Volume sample(const fs::path&, const Settings& = {}) const = 0;
-    virtual Inventory scan(const fs::path&, const std::stop_token&, const Progress&,
+    virtual Inventory scan(const fs::path&, const std::stop_token&, const WalkControl&,
                            const std::set<fs::path>& excluded, RuleSet*) const = 0;
-    virtual Finding measure(const fs::path&, const std::stop_token&, const Progress& = {},
+    virtual Finding measure(const fs::path&, const std::stop_token&, const WalkControl& = {},
                             bool go_build = false) const = 0;
     virtual std::string installation(const fs::path&) const = 0;
     virtual std::string socket_identity(const fs::path&) const = 0;
@@ -39,9 +39,9 @@ class NativeFilesystem final : public Filesystem {
     DirectoryId identify(const fs::path&, const fs::path&) const override;
     Bytes available(const fs::path&) const override;
     Volume sample(const fs::path&, const Settings&) const override;
-    Inventory scan(const fs::path&, const std::stop_token&, const Progress&, const std::set<fs::path>&,
-                   RuleSet*) const override;
-    Finding measure(const fs::path&, const std::stop_token&, const Progress&,
+    Inventory scan(const fs::path&, const std::stop_token&, const WalkControl&,
+                   const std::set<fs::path>&, RuleSet*) const override;
+    Finding measure(const fs::path&, const std::stop_token&, const WalkControl&,
                     bool go_build) const override;
     std::string installation(const fs::path&) const override;
     std::string socket_identity(const fs::path&) const override;

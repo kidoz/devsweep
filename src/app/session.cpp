@@ -45,7 +45,7 @@ std::shared_ptr<const Snapshot> Session::scan_shared(ScanRequest req, const std:
     RefreshHint hint;
     // A cancelled or failed attempt consumes a generation and invalidates reuse.
     if (!dirty.empty() && current->generation == generation && !current->errors &&
-        request.settings == req.settings && !current->summaries.empty())
+        request.settings == req.settings && request.limits == req.limits && !current->summaries.empty())
         hint = {current.get(), std::move(dirty)};
     auto published = std::make_shared<Snapshot>(
         services.inventory.discover(req, ++generation, stop, sink, std::move(hint)));

@@ -57,13 +57,13 @@ Volume NativeFilesystem::sample(const fs::path& path, const Settings& settings) 
     return devsweep::sample(path, settings);
 }
 Inventory NativeFilesystem::scan(const fs::path& root, const std::stop_token& stop,
-                                 const Progress& progress, const std::set<fs::path>& excluded,
+                                 const WalkControl& control, const std::set<fs::path>& excluded,
                                  RuleSet* rules) const {
-    return devsweep::scan(root, stop, progress, excluded, rules);
+    return devsweep::scan(root, stop, control, excluded, rules);
 }
 Finding NativeFilesystem::measure(const fs::path& path, const std::stop_token& stop,
-                                  const Progress& progress, bool go_build) const {
-    return devsweep::measure(path, stop, progress, go_build);
+                                  const WalkControl& control, bool go_build) const {
+    return devsweep::measure(path, stop, control, go_build);
 }
 std::string NativeFilesystem::socket_identity(const fs::path& path) const {
     struct stat socket{};

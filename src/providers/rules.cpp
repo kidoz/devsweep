@@ -1,5 +1,6 @@
 #include "rules.hpp"
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cstdlib>
 #include <stdexcept>
@@ -98,14 +99,19 @@ void RuleSet::add(const fs::path& file, std::unique_ptr<InventoryRules> runtime)
         run->reporting = runtime->reporting;
         if (profile) run->peak_bytes = runtime->peak_bytes();
     }
+    auto names = runtime->marker_names();
+    for (size_t i = 0; i < names.size() && i < 32; ++i)
+        targets[names[i]].push_back({entries.size(), std::uint32_t{1} << i});
     entries.push_back({file, std::move(runtime), run});
 }
 
 void RuleSet::observe(MarkerSets& sets, std::string_view name, bool directory) const {
-    for (size_t i = 0; i < entries.size(); ++i) {
-        if (!entries[i].runtime) continue;
-        auto& mask = directory ? sets[i].directories : sets[i].files;
-        mask |= entries[i].runtime->marker(name);
+    auto found = targets.find(name);
+    if (found == targets.end()) return;
+    for (const auto& target : found->second) {
+        if (!entries[target.index].runtime) continue;
+        auto& set = sets[target.index];
+        (directory ? set.directories : set.files) |= target.bit;
     }
 }
 
@@ -140,12 +146,13 @@ RuleMatch RuleSet::detect(std::string_view name, const MarkerSets& here, const M
 
 #ifdef HAVE_LUA
 namespace {
-constexpr size_t memory_limit = size_t{1024} * 1024;
+
 constexpr int hook_interval = 100;
 constexpr int instruction_limit = 20000;
 
 struct Budget {
     std::stop_token stop;
+    size_t limit;
     size_t used{}, peak{};
     int remaining{};
 
@@ -159,7 +166,7 @@ struct Budget {
             budget.used = rest;
             return nullptr;
         }
-        if (size > memory_limit - rest) return nullptr;
+        if (size > budget.limit - rest) return nullptr;
         void* result = std::realloc(ptr, size);
         if (result) {
             budget.used = rest + size;
@@ -311,7 +318,7 @@ class LuaRules final : public InventoryRules {
     }
 
     void push_parameters(lua_State* l) const {
-        lua_newtable(l);
+        lua_createtable(l, 0, static_cast<int>(parameters.size()));
         for (const auto& [key, value] : parameters) {
             if (auto flag = std::get_if<bool>(&value))
                 lua_pushboolean(l, *flag);
@@ -347,9 +354,12 @@ class LuaRules final : public InventoryRules {
     }
 
     void push_markers(lua_State* l, const char* field, std::uint32_t mask) const {
-        lua_newtable(l);
-        for (size_t i = 0; i < markers.size(); ++i) {
-            if (!(mask & (std::uint32_t{1} << i))) continue;
+        // Validation supplies an all-bits mask even for a shorter marker list.
+        if (markers.size() < 32) mask &= (std::uint32_t{1} << markers.size()) - 1U;
+        lua_createtable(l, 0, std::popcount(mask));
+        while (mask) {
+            auto i = std::countr_zero(mask);
+            mask &= mask - 1U;
             lua_pushboolean(l, 1);
             lua_setfield(l, -2, markers[i].c_str());
         }
@@ -384,8 +394,8 @@ class LuaRules final : public InventoryRules {
     }
 
   public:
-    LuaRules(std::string_view source, std::stop_token stop)
-        : budget{std::move(stop)},
+    LuaRules(std::string_view source, std::stop_token stop, unsigned kib)
+        : budget{std::move(stop), size_t{kib} * 1024},
           state(lua_newstate(Budget::allocate, &budget, luaL_makeseed(nullptr)), lua_close) {
         auto l = state.get();
         if (!l) throw std::runtime_error("Cannot initialize Lua");
@@ -505,8 +515,9 @@ class LuaRules final : public InventoryRules {
 
 RuleFactory lua_rules() {
 #ifdef HAVE_LUA
-    return [](std::string_view source, std::stop_token stop) {
-        return std::make_unique<LuaRules>(source, std::move(stop));
+    return [](std::string_view source, std::stop_token stop, unsigned kib) {
+        if (kib < 64 || kib > 1024) throw std::runtime_error("Invalid Lua memory limit");
+        return std::make_unique<LuaRules>(source, std::move(stop), kib);
     };
 #else
     return {};

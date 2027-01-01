@@ -23,6 +23,8 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
     };
     o.command = desktop ? "scan" : next();
     auto& r = o.request;
+    if (desktop) r.limits.cache_dirs = 4096;
+    bool scan_options = false;
     if (o.command == "plugins") {
         auto action = next();
         if (action == "init" || action == "catalog" || action == "installed" || action == "install" ||
@@ -113,7 +115,25 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
             add_rule_file(r.rules, arg);
         } else if (arg == "--profile-plugins" && o.command != "monitor")
             r.profile_plugins = true;
-        else if (arg == "--caches")
+        else if (o.command == "scan" &&
+                 (arg == "--scan-workers" || arg == "--scan-rate" || arg == "--lua-memory-kib" ||
+                  (desktop && arg == "--scan-cache-dirs"))) {
+            scan_options = true;
+            auto value = number();
+            if (arg == "--scan-workers") {
+                if (value < 1 || value > 2) throw std::runtime_error("Scan workers must be 1 or 2");
+                r.limits.workers = value;
+            } else if (arg == "--scan-rate") {
+                r.limits.entries_per_second = value;
+            } else if (arg == "--lua-memory-kib") {
+                if (value < 64 || value > 1024)
+                    throw std::runtime_error("Lua memory must be 64 to 1024 KiB");
+                r.limits.lua_kib = value;
+            } else {
+                if (value > 65536) throw std::runtime_error("Scan cache must be 0 to 65536 directories");
+                r.limits.cache_dirs = value;
+            }
+        } else if (arg == "--caches")
             r.caches = true;
         else if (arg == "--docker")
             r.docker = true;
@@ -164,7 +184,7 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
         throw std::runtime_error("Select rules for plugin options");
     if (validate || o.command == "history" ||
         (desktop && r.roots.empty() && !persist &&
-         (user_rules || !r.rules.empty() || (o.log_json && argc == 2))))
+         (scan_options || user_rules || !r.rules.empty() || (o.log_json && argc == 2))))
         return o;
     if (r.roots.empty() || ((o.command == "clean" || o.command == "preview") && o.selections.empty()))
         throw std::runtime_error("Specify roots and explicitly select cleanup items");

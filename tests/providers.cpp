@@ -37,7 +37,7 @@ struct VirtualFiles final : Filesystem {
     Volume sample(const fs::path& path, const Settings&) const override {
         return {7, path, GiB, 100 * GiB, 50 * GiB};
     }
-    Inventory scan(const fs::path&, const std::stop_token&, const Progress&,
+    Inventory scan(const fs::path&, const std::stop_token&, const WalkControl&,
                    const std::set<fs::path>& excluded, RuleSet* rules) const override {
         if (rules) require(rules->detect("dir", {}, {}).label == "Fake");
         if (unavailable) throw std::runtime_error("No access");
@@ -45,7 +45,7 @@ struct VirtualFiles final : Filesystem {
         result.entries = excluded.contains(cache) ? 1 : 0;
         return result;
     }
-    Finding measure(const fs::path& path, const std::stop_token&, const Progress&,
+    Finding measure(const fs::path& path, const std::stop_token&, const WalkControl&,
                     bool go) const override {
         require(path == cache && go);
         Finding f;
@@ -104,11 +104,13 @@ void exercise_rules() {
     VirtualRunner runner;
     ProviderRegistry registry(files, runner);
     int calls{};
-    LocalInventory inventory(registry, [&](std::string_view source, const std::stop_token& token) {
-        require(source == "fixture" && !token.stop_requested());
-        ++calls;
-        return std::make_unique<FakeRules>();
-    });
+    LocalInventory inventory(registry,
+                             [&](std::string_view source, const std::stop_token& token, unsigned kib) {
+                                 require(kib == 1024);
+                                 require(source == "fixture" && !token.stop_requested());
+                                 ++calls;
+                                 return std::make_unique<FakeRules>();
+                             });
     ScanRequest req;
     req.roots = {"/virtual/project"};
     req.rules = {"/virtual/rules"};
@@ -124,7 +126,7 @@ void exercise_rules() {
     if (auto create = lua_rules()) {
         std::stop_source stop;
         auto rules =
-            create("return {markers={}, detect=function() return 'Site' end}", stop.get_token());
+            create("return {markers={}, detect=function() return 'Site' end}", stop.get_token(), 1024);
         stop.request_stop();
         reject([&] { rules->detect("dir", {}, {}); });
     }

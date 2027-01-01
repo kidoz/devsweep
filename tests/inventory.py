@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -24,6 +25,29 @@ class Inventory(unittest.TestCase):
 
     def scan(self):
         return subprocess.check_output([cli, 'scan', self.root], text=True)
+
+    def test_scan_limits(self):
+        self.file("project/package.json")
+        for i in range(24):
+            self.file(f"project/node_modules/{i}", 1)
+        command = [cli, "scan", self.root / "project", "--json"]
+        normal = json.loads(subprocess.check_output(command))
+        start = time.monotonic()
+        paced = subprocess.run(
+            [*command, "--scan-workers", "1", "--scan-rate", "100", "--progress"],
+            check=True, capture_output=True, text=True, timeout=8,
+        )
+        limited = json.loads(paced.stdout)
+        self.assertGreaterEqual(time.monotonic() - start, 0.22)
+        self.assertTrue(any(0 < json.loads(line)["count"] < 26
+                            for line in paced.stderr.splitlines()))
+        self.assertEqual(normal["resources"], limited["resources"])
+        self.assertEqual(limited["entries"], 26)
+        for flag, value in (("--scan-workers", "0"), ("--scan-workers", "3"),
+                            ("--scan-rate", "1000001"), ("--scan-rate", "-1"),
+                            ("--lua-memory-kib", "63"), ("--lua-memory-kib", "1025")):
+            result = subprocess.run([*command, flag, value], capture_output=True)
+            self.assertEqual(result.returncode, 2)
 
     def test_batched_metadata_and_streamed_descent(self):
         self.file("package.json")

@@ -214,12 +214,15 @@ struct Walker {
     DirectoryId root;
     std::set<ino_t> ancestors;
     const std::stop_token& stop;
-    Progress progress;
+    WalkControl control;
     const std::set<fs::path>& excluded;
     bool force, go_build;
     RuleSet* rules;
     const uid_t uid = geteuid();
     DirectoryReader reader{};
+    bool linked{};
+    size_t visited{};
+    size_t next_report{control.report_batch};
 
     // go clean -cache preserves e.g. README and the trim timestamp.
     bool in_scope(std::string_view name, bool root_level) const {
@@ -270,9 +273,83 @@ struct Walker {
         std::vector<std::string> children;
         fs::path next;
     };
+    bool reuse(BranchRefresh& cache, const fs::path& path, ino_t inode, Finding* active) {
+        if (!cache.previous) return false;
+        auto found = cache.previous->find(path);
+        if (found == cache.previous->end()) return false;
+        const auto& saved = found->second;
+        if (saved.inode != inode || saved.measured != bool(active)) return false;
+        for (const auto& change : cache.changes)
+            if (within(change, path) || within(path, change)) return false;
+        result.entries += saved.entries;
+        result.links_skipped += saved.links;
+        result.mounts_skipped += saved.mounts;
+        if (active) {
+            active->logical += saved.logical;
+            active->allocated += saved.allocated;
+            active->recovery += saved.allocated;
+            active->fingerprint += saved.fingerprint;
+            active->entries += saved.recorded;
+            active->latest = std::max(active->latest, saved.latest);
+            active->unsafe |= saved.unsafe;
+        } else {
+            cache.reused.insert(path);
+        }
+        ++cache.hits;
+        // Keep descendants available for a later edit inside this branch.
+        for (auto it = found; it != cache.previous->end() && cache.next.size() < cache.limit &&
+                              within(it->first, path) && !stop.stop_requested();
+             ++it)
+            cache.next.insert(*it);
+        return true;
+    }
+
+    // Reserve the parent first so a small cache still covers large subtrees.
+    DirectorySummary* begin_summary(const fs::path& path, const OpenDirectoryInfo& here,
+                                    Finding* active) {
+        auto& cache = *control.branches;
+        if (linked || cache.next.size() >= cache.limit) return nullptr;
+        auto& summary = cache.next[path];
+        summary.inode = here.status.st_ino;
+        summary.entries = result.entries;
+        summary.links = result.links_skipped;
+        summary.mounts = result.mounts_skipped;
+        summary.measured = active != nullptr;
+        if (active) {
+            summary.logical = active->logical;
+            summary.allocated = active->allocated;
+            summary.fingerprint = active->fingerprint;
+            summary.recorded = active->entries;
+            std::swap(summary.latest, active->latest);
+            std::swap(summary.unsafe, active->unsafe);
+        }
+        return &summary;
+    }
+    void end_summary(DirectorySummary& summary, Finding* active) const {
+        if (active) {
+            summary.logical = active->logical - summary.logical;
+            summary.allocated = active->allocated - summary.allocated;
+            summary.fingerprint = active->fingerprint - summary.fingerprint;
+            summary.recorded = active->entries - summary.recorded;
+            std::swap(summary.latest, active->latest);
+            std::swap(summary.unsafe, active->unsafe);
+            active->latest = std::max(active->latest, summary.latest);
+            active->unsafe |= summary.unsafe;
+        }
+        summary.entries = result.entries - summary.entries;
+        summary.links = result.links_skipped - summary.links;
+        summary.mounts = result.mounts_skipped - summary.mounts;
+    }
+
     void walk(DIR* dir, const OpenDirectoryInfo& here, const fs::path& path, const Markers& parent,
               const fs::path& cargo, Finding* active, bool included = true,
               Finding* candidate = nullptr) {
+        DirectorySummary* summary = nullptr;
+        Finding* outer = active;
+        if (control.branches && path != root.root) {
+            if (reuse(*control.branches, path, here.status.st_ino, active)) return;
+            summary = begin_summary(path, here, active);
+        }
         const auto first_row = result.rows.size();
         auto before = result.errors, skipped = result.links_skipped;
         int fd = dirfd(dir);
@@ -319,7 +396,15 @@ struct Walker {
             if (stop.stop_requested()) return;
             std::string_view name(raw);
             if (name == "." || name == "..") return;
-            if (++result.entries % 256 == 0 && progress) progress(result.entries);
+            if (control.pace) {
+                control.pace();
+                if (stop.stop_requested()) return;
+            }
+            ++result.entries;
+            if (++visited == next_report) {
+                next_report += control.report_batch;
+                if (control.report) control.report(visited);
+            }
             if (name == ".git" || name == ".hg" || name == ".svn") {
                 row.unsafe = true;
                 return;
@@ -345,6 +430,7 @@ struct Walker {
                 record(uid, row, st, name, included && in_scope(name, !active));
                 if (candidate) record(uid, *candidate, st, name);
             } else if (S_ISREG(st.st_mode)) {
+                if (st.st_nlink > 1) linked = true;
                 if (!active) markers.file(name);
                 if (rules && !active && !candidate) rules->observe(markers.custom, name, false);
                 if (force && (project_marker(name) || name == "Cargo.toml" || name == "CMakeLists.txt" ||
@@ -372,6 +458,7 @@ struct Walker {
         }
         descend();
         if (stop.stop_requested()) return;
+        if (summary) end_summary(*summary, outer);
         // Keep looking for native matches and Cargo manifests inside a proposed
         // rule match. Any nested native finding takes precedence over that proposal.
         if (candidate) candidate->unsafe |= row.unsafe;
@@ -386,7 +473,7 @@ struct Walker {
         }
     }
 };
-Inventory collect(const fs::path& root, const std::stop_token& stop, Progress progress,
+Inventory collect(const fs::path& root, const std::stop_token& stop, WalkControl control,
                   const std::set<fs::path>& excluded, bool force, bool go_build = false,
                   RuleSet* rules = nullptr) {
     auto resolved = fs::canonical(root);
@@ -397,8 +484,33 @@ Inventory collect(const fs::path& root, const std::stop_token& stop, Progress pr
     if (fd < 0 || !opened.read(fd) || opened.status.st_ino != id.inode ||
         VolumeId(opened.status.st_dev) != id.volume)
         throw std::runtime_error("Root changed during scan");
-    Walker walker{{}, id, {id.inode}, stop, std::move(progress), excluded, force, go_build, rules};
+    Walker walker{{}, id, {id.inode}, stop, std::move(control), excluded, force, go_build, rules};
+    auto* cache = walker.control.branches;
+    if (cache) {
+        // A manifest or lockfile can change detection in sibling directories.
+        std::set<fs::path> parents;
+        for (const auto& path : cache->changes) {
+            Markers m;
+            m.file(path.filename().native());
+            if (m.node || m.dotnet || m.cargo || m.python || m.gradle || m.maven || m.composer ||
+                !m.manager.empty())
+                parents.insert(path.parent_path());
+        }
+        cache->changes.merge(parents);
+    }
     walker.walk(dir.get(), opened, resolved, {}, {}, nullptr);
+    if (cache && (walker.result.errors || stop.stop_requested())) cache->next.clear();
+    if (cache && walker.linked) {
+        // A new hard link can join two previously independent branches.
+        cache->next.clear();
+        if (cache->hits && !stop.stop_requested()) {
+            cache->hits = 0;
+            cache->reused.clear();
+            walker.control.branches = nullptr;
+            walker.control.report = {};
+            return collect(root, stop, std::move(walker.control), excluded, force, go_build, rules);
+        }
+    }
     return std::move(walker.result);
 }
 } // namespace
@@ -414,12 +526,12 @@ Volume sample(const fs::path& path, const Settings& settings) {
     auto space = fs::space(path);
     return {id, path, space.available, space.capacity, settings.target(id)};
 }
-Inventory scan(const fs::path& root, const std::stop_token& stop, Progress progress,
+Inventory scan(const fs::path& root, const std::stop_token& stop, WalkControl control,
                const std::set<fs::path>& excluded, RuleSet* rules) {
-    return collect(root, stop, std::move(progress), excluded, false, false, rules);
+    return collect(root, stop, std::move(control), excluded, false, false, rules);
 }
-Finding measure(const fs::path& path, const std::stop_token& stop, Progress progress, bool go_build) {
-    auto result = collect(path, stop, std::move(progress), {}, true, go_build);
+Finding measure(const fs::path& path, const std::stop_token& stop, WalkControl control, bool go_build) {
+    auto result = collect(path, stop, std::move(control), {}, true, go_build);
     if (stop.stop_requested() || result.rows.empty())
         throw std::runtime_error("Measurement interrupted");
     return std::move(result.rows.front());

@@ -3,12 +3,39 @@
 #include "rule_sources.hpp"
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <iterator>
 #include <mutex>
 #include <thread>
 
 namespace devsweep {
 namespace {
+// Both volume workers reserve entries on one clock. Permit up to 10 ms of
+// batching so high rates do not turn every entry into a timer wakeup.
+class ScanPacer {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point next{};
+    std::mutex guard;
+    std::condition_variable_any timer;
+
+  public:
+    void acquire(unsigned rate, const std::stop_token& stop) {
+        using namespace std::chrono_literals;
+        std::unique_lock lock(guard);
+        auto now = Clock::now();
+        auto due = std::max(next, now);
+        next = due + std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(1.0 / rate));
+        if (due > now + 10ms) timer.wait_until(lock, stop, due, [] { return false; });
+    }
+};
+
+// Skipped discovery branches are disjoint. Only the nearest predecessor
+// can contain this path.
+bool covered(const std::set<fs::path>& branches, const fs::path& path) {
+    auto it = branches.upper_bound(path);
+    return it != branches.begin() && within(path, *std::prev(it));
+}
+
 void merge(Snapshot& snap, Inventory& part) {
     snap.errors += part.errors;
     snap.entries += part.entries;
@@ -48,8 +75,8 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
         std::vector<Finding> caches;
     };
     std::map<VolumeId, Group> groups;
-    const bool reusable = paths.size() > 1 && req.rules.empty() && !req.caches && !req.docker &&
-                          !req.temporary && !req.trust_cargo;
+    const bool reusable = (paths.size() > 1 || req.limits.cache_dirs) && req.rules.empty() &&
+                          !req.caches && !req.docker && !req.temporary && !req.trust_cargo;
     for (auto& path : paths) {
         if (stop.stop_requested()) break;
         auto v = files.sample(path, req.settings);
@@ -67,18 +94,26 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
     req.roots = s.roots;
     // Check every canonical root before reusing any of the prior generation.
     // Unknown events, changed mounts and replaced directories force a full walk.
-    std::set<fs::path> reused;
+    std::set<fs::path> reused, reused_branches;
     const auto* prior = hint.previous;
-    if (reusable && prior && !stop.stop_requested() && !prior->errors && !prior->interrupted &&
+    const bool incremental =
+        reusable && prior && !stop.stop_requested() && !prior->errors && !prior->interrupted &&
         prior->roots == s.roots && !hint.dirty.empty() &&
         std::all_of(hint.dirty.begin(), hint.dirty.end(),
-                    [&](const auto& root) { return s.summaries.contains(root); }) &&
+                    [&](const auto& path) {
+                        return path == path.lexically_normal() &&
+                               std::any_of(s.roots.begin(), s.roots.end(),
+                                           [&](const auto& root) { return within(path, root); });
+                    }) &&
         std::all_of(s.summaries.begin(), s.summaries.end(), [&](const auto& item) {
             auto old = prior->summaries.find(item.first);
             return old != prior->summaries.end() && old->second.identity == item.second.identity;
-        })) {
+        });
+    if (incremental) {
         for (auto& [root, summary] : s.summaries) {
-            if (hint.dirty.contains(root)) continue;
+            if (std::any_of(hint.dirty.begin(), hint.dirty.end(),
+                            [&](const auto& change) { return within(change, root); }))
+                continue;
             reused.insert(root);
             summary = prior->summaries.at(root);
             s.entries += summary.entries;
@@ -100,6 +135,8 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
     work.reserve(groups.size());
     for (auto& [_, g] : groups)
         work.push_back(&g);
+    ScanPacer pacer;
+    const auto cache_limit = s.roots.empty() ? 0 : req.limits.cache_dirs / s.roots.size();
     std::atomic_size_t next{};
     std::mutex guard;
     size_t visited = 0;
@@ -120,6 +157,12 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                     sink({id, "Scanning", visited});
                 }
             };
+            WalkControl control{progress, {}, nullptr};
+            if (auto rate = req.limits.entries_per_second) {
+                control.pace = [&, rate] { pacer.acquire(rate, stop); };
+                // Let the time-based progress gate run even on a slow walk.
+                control.report_batch = std::clamp(rate / 40, 1U, 256U);
+            }
             for (auto& root : work[i]->roots) {
                 if (reused.contains(root)) continue;
                 if (stop.stop_requested()) return;
@@ -129,15 +172,35 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                     for (const auto& source : sources) {
                         if (stop.stop_requested()) return;
                         try {
-                            rules.add(source.file, source.create(create_rules, stop));
+                            rules.add(source.file,
+                                      source.create(create_rules, stop, req.limits.lua_kib));
                         } catch (const std::runtime_error& e) {
                             rules.issues.push_back(display(source.file.string()) + " • " + e.what());
                         }
                     }
                     if (auto error = rules.bindings.error(); !error.empty())
                         rules.issues.push_back(error);
+                    BranchRefresh branches;
+                    auto project = control;
+                    if (reusable && cache_limit) {
+                        branches.limit = cache_limit;
+                        project.branches = &branches;
+                        if (incremental) {
+                            branches.previous = prior->summaries.at(root).index.get();
+                            for (const auto& path : hint.dirty)
+                                if (within(path, root)) branches.changes.insert(path);
+                        }
+                    }
                     auto part =
-                        files.scan(root, stop, progress, excluded, sources.empty() ? nullptr : &rules);
+                        files.scan(root, stop, project, excluded, sources.empty() ? nullptr : &rules);
+                    if (!branches.reused.empty()) {
+                        const auto& old = prior->summaries.at(root);
+                        for (const auto& path : std::span(prior->manifests)
+                                                    .subspan(old.manifest_start, old.manifest_count)) {
+                            if (stop.stop_requested()) return;
+                            if (covered(branches.reused, path)) part.manifests.push_back(path);
+                        }
+                    }
                     std::lock_guard lock(guard);
                     for (const auto& [plugin, available] : rules.bindings.available) {
                         auto& status = s.providers["Lua/" + plugin];
@@ -155,9 +218,14 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                     rules_failed |= !rules.issues.empty();
                     s.errors += rules.issues.size();
                     s.issues.insert(s.issues.end(), rules.issues.begin(), rules.issues.end());
-                    visited += part.entries - previous;
+                    // A hard-link retry may see fewer entries than the first pass.
+                    if (part.entries > previous) visited += part.entries - previous;
                     if (reusable) {
                         auto& summary = s.summaries.at(root);
+                        if (!branches.next.empty())
+                            summary.index = std::make_shared<DirectoryIndex>(std::move(branches.next));
+                        s.reused_directories += branches.hits;
+                        reused_branches.merge(branches.reused);
                         summary.entries = part.entries;
                         summary.links = part.links_skipped;
                         summary.mounts = part.mounts_skipped;
@@ -175,7 +243,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                 if (stop.stop_requested()) return;
                 try {
                     previous = 0;
-                    auto f = files.measure(cache.path, stop, progress, cache.kind == "Go build");
+                    auto f = files.measure(cache.path, stop, control, cache.kind == "Go build");
                     f.id = cache.id;
                     f.owners = cache.owners;
                     f.action = cache.action;
@@ -196,7 +264,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
             }
         }
     };
-    if (work.size() > 1) {
+    if (work.size() > 1 && req.limits.workers > 1) {
         std::jthread first(worker);
         worker();
     } else
@@ -233,7 +301,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
             auto source = std::find_if(sources.begin(), sources.end(),
                                        [&](const auto& file) { return file.file == run.source; });
             if (source == sources.end()) throw std::runtime_error("Missing report source");
-            auto runtime = source->create(create_rules, stop);
+            auto runtime = source->create(create_rules, stop, req.limits.lua_kib);
             PluginBindings bindings(req.plugin_options);
             bindings.bind(*runtime);
             run.advice = runtime->report(run.totals);
@@ -245,11 +313,12 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
         }
     }
     // Previous rows already include pin state and provider annotations.
-    if (!reused.empty()) {
+    if (!reused.empty() || !reused_branches.empty()) {
         for (const auto& row : prior->rows) {
             if (stop.stop_requested()) break;
             auto dir = std::get_if<DirectoryId>(&row.id);
-            if (dir && reused.contains(dir->root)) s.rows.push_back(row);
+            if (dir && (reused.contains(dir->root) || covered(reused_branches, row.path)))
+                s.rows.push_back(row);
         }
     }
     s.interrupted |= stop.stop_requested();

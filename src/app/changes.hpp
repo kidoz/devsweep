@@ -11,8 +11,17 @@ namespace devsweep {
 bool internal_change(std::string_view path);
 struct RootChanges {
     bool all{};
-    std::set<fs::path> roots;
-    explicit operator bool() const { return all || !roots.empty(); }
+    static constexpr size_t max_paths = 256;
+    std::set<fs::path> paths;
+    explicit operator bool() const { return all || !paths.empty(); }
+    void add(const fs::path* path) {
+        if (all) return;
+        if (path) paths.insert(*path);
+        if (!path || paths.size() > max_paths) {
+            all = true;
+            paths.clear();
+        }
+    }
 };
 class ChangeSource {
   public:
@@ -45,11 +54,12 @@ class RefreshSchedule {
         last_event.reset();
         pending = {};
     }
-    void changed(Clock::time_point now, RootChanges delta = {true, {}}) {
+    void changed(Clock::time_point now, const RootChanges& delta = {true, {}}) {
         if (!delta) return;
         last_event = now;
-        pending.all |= delta.all;
-        pending.roots.merge(delta.roots);
+        if (delta.all) pending.add(nullptr);
+        for (const auto& path : delta.paths)
+            pending.add(&path);
     }
     bool due(Clock::time_point now, bool native, const ScanRequest& request) const {
         using namespace std::chrono_literals;
@@ -57,11 +67,11 @@ class RefreshSchedule {
                (last_event && now - last_scan >= 30s && now - *last_event >= 2s);
     }
     std::set<fs::path> dirty(Clock::time_point now, bool native, const ScanRequest& request) const {
-        if (!native || pending.all || request.roots.size() < 2 || !request.rules.empty() ||
-            request.caches || request.docker || request.temporary || request.trust_cargo ||
-            reconcile(now, native, request))
+        if (!native || pending.all || (request.roots.size() < 2 && !request.limits.cache_dirs) ||
+            !request.rules.empty() || request.caches || request.docker || request.temporary ||
+            request.trust_cargo || reconcile(now, native, request))
             return {};
-        return pending.roots;
+        return pending.paths;
     }
 };
 
@@ -71,7 +81,7 @@ class ChangeFeed final : public ChangeSource {
     std::mutex guard;
     RootChanges pending;
     std::vector<fs::path> watched;
-    void mark(const fs::path* root = nullptr);
+    void mark(const fs::path* path = nullptr);
     std::jthread worker;
     void watch(const std::vector<fs::path>&, const std::stop_token&);
 

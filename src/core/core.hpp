@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -139,7 +140,15 @@ struct Settings {
 inline constexpr size_t max_rule_files = 16;
 inline constexpr int rule_api_version = 1;
 inline constexpr int plugin_api_version = 2;
+struct ScanLimits {
+    unsigned workers{2};
+    unsigned entries_per_second{};
+    unsigned lua_kib{1024};
+    unsigned cache_dirs{};
+    bool operator==(const ScanLimits&) const = default;
+};
 struct ScanRequest {
+    ScanLimits limits;
     std::vector<fs::path> roots;
     Settings settings;
     std::vector<fs::path> rules;
@@ -148,14 +157,25 @@ struct ScanRequest {
     bool caches{}, docker{}, temporary{}, trust_cargo{};
     std::chrono::milliseconds timeout{10000};
 };
+// Only complete, independently countable subtrees can be reused. A measured
+// subtree contributes to its outer finding, excluding the directory itself.
+struct DirectorySummary {
+    std::uint64_t inode{};
+    size_t entries{}, links{}, mounts{};
+    bool measured{}, unsafe{};
+    Bytes logical{}, allocated{}, fingerprint{}, recorded{};
+    std::time_t latest{};
+};
+using DirectoryIndex = std::map<fs::path, DirectorySummary>;
 // Per-root counts let a desktop refresh reuse findings without a per-file index.
 struct RootSummary {
     DirectoryId identity;
+    std::shared_ptr<const DirectoryIndex> index;
     size_t entries{}, links{}, mounts{}, manifest_start{}, manifest_count{};
 };
 struct Snapshot : Inventory {
     std::map<fs::path, RootSummary> summaries;
-    size_t reused_roots{};
+    size_t reused_roots{}, reused_directories{};
     SnapshotId generation{};
     std::vector<fs::path> roots;
     std::map<VolumeId, Volume> volumes;

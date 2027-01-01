@@ -274,9 +274,9 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                 std::to_string(visible.size()) + " of " + std::to_string(data->rows.size()) +
                 " shown   •   " +
                 (data->changes ? std::to_string(*data->changes) + " changed   •   " : "") +
-                (data->errors         ? "Partial coverage"
-                 : data->reused_roots ? "Incremental refresh"
-                                      : "Complete walk") +
+                (data->errors                                       ? "Partial coverage"
+                 : (data->reused_roots || data->reused_directories) ? "Incremental refresh"
+                                                                    : "Complete walk") +
                 "   •   Last scan " + std::to_string((std::time(nullptr) - data->finished) / 60) +
                 " min ago");
     }

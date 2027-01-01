@@ -78,12 +78,9 @@ bool internal_change(std::string_view path) {
 std::unique_ptr<ChangeSource> native_changes(const std::vector<fs::path>& roots) {
     return std::make_unique<ChangeFeed>(roots);
 }
-void ChangeFeed::mark(const fs::path* root) {
+void ChangeFeed::mark(const fs::path* path) {
     std::lock_guard lock(guard);
-    if (!root)
-        pending.all = true;
-    else if (!pending.all)
-        pending.roots.insert(*root);
+    pending.add(path);
 }
 ChangeFeed::ChangeFeed(std::vector<fs::path> roots)
     : watched(std::move(roots)), worker([this](const std::stop_token& stop) {
@@ -136,8 +133,9 @@ void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token
                 bool matched = false;
                 for (const auto& root : self->watched) {
                     if (!within(path, root)) continue;
-                    self->mark(&root);
+                    self->mark(&path);
                     matched = true;
+                    break;
                 }
                 if (!matched) self->mark();
             } catch (...) {
@@ -181,9 +179,9 @@ struct Watches {
     int notify;
     const std::stop_token& stop;
     size_t count{};
-    const fs::path* root{};
-    std::map<int, const fs::path*> owners{};
-    bool install(int parent, const char* name, dev_t device = 0, unsigned depth = 0) {
+    std::map<int, fs::path> directories{};
+    bool install(int parent, const char* name, const fs::path& path, dev_t device = 0,
+                 unsigned depth = 0) {
         if (depth >= 256 || ++count > 8192 || stop.stop_requested()) return false;
         int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) return false;
@@ -201,8 +199,8 @@ struct Watches {
             IN_CREATE | IN_DELETE | IN_MOVE | IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF;
         int wd = inotify_add_watch(notify, target.c_str(), mask);
         if (wd < 0) return false;
-        auto [it, fresh] = owners.emplace(wd, root);
-        if (!fresh && it->second != root) it->second = nullptr;
+        auto [it, fresh] = directories.emplace(wd, path);
+        if (!fresh && it->second != path) it->second.clear();
         while (!stop.stop_requested()) {
             errno = 0;
             auto entry = readdir(dir.get());
@@ -217,7 +215,7 @@ struct Watches {
                 if (fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW)) return false;
                 if (!S_ISDIR(st.st_mode)) continue;
             }
-            if (!install(fd, entry->d_name, here.st_dev, depth + 1)) return false;
+            if (!install(fd, entry->d_name, path / entry->d_name, here.st_dev, depth + 1)) return false;
         }
         return false;
     }
@@ -230,8 +228,7 @@ void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token
         if (notify.fd < 0) return;
         Watches tree{notify.fd, stop};
         for (const auto& root : roots) {
-            tree.root = &root;
-            if (!tree.install(AT_FDCWD, root.c_str())) return;
+            if (!tree.install(AT_FDCWD, root.c_str(), root)) return;
         }
         ready = true;
         if (reconnecting) mark();
@@ -253,8 +250,13 @@ void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token
                         (IN_IGNORED | IN_Q_OVERFLOW | IN_MOVE_SELF | IN_DELETE_SELF | IN_UNMOUNT) ||
                     ((record->mask & IN_ISDIR) && (record->mask & (IN_CREATE | IN_DELETE | IN_MOVE))))
                     rebuild = true;
-                auto it = tree.owners.find(record->wd);
-                mark(rebuild || it == tree.owners.end() ? nullptr : it->second);
+                auto it = tree.directories.find(record->wd);
+                if (rebuild || it == tree.directories.end() || it->second.empty()) {
+                    mark();
+                } else {
+                    auto path = record->len ? it->second / record->name : it->second;
+                    mark(&path);
+                }
             }
         }
         ready = false;

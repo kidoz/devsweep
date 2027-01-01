@@ -8,6 +8,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace devsweep {
@@ -35,6 +36,7 @@ class InventoryRules {
   public:
     virtual ~InventoryRules() = default;
     std::uint32_t marker(std::string_view name) const;
+    std::span<const std::string> marker_names() const { return markers; }
     std::optional<PluginIdentity> plugin;
     std::map<std::string, Parameter> parameters;
     bool reporting{};
@@ -56,7 +58,8 @@ class PluginBindings {
 };
 
 // Each worker gets an independent state for each root.
-using RuleFactory = std::function<std::unique_ptr<InventoryRules>(std::string_view, std::stop_token)>;
+using RuleFactory =
+    std::function<std::unique_ptr<InventoryRules>(std::string_view, std::stop_token, unsigned)>;
 RuleFactory lua_rules();
 
 using MarkerSets = std::array<RuleMarkers, max_rule_files>;
@@ -75,6 +78,16 @@ class RuleSet {
         PluginRun* run;
     };
     std::vector<Entry> entries;
+    struct MarkerTarget {
+        size_t index;
+        std::uint32_t bit;
+    };
+    struct NameHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view name) const { return std::hash<std::string_view>{}(name); }
+    };
+    // Own the names because a detector may be retired in the middle of a walk.
+    std::unordered_map<std::string, std::vector<MarkerTarget>, NameHash, std::equal_to<>> targets;
 
   public:
     PluginBindings bindings;

@@ -43,6 +43,14 @@ int main() try {
         return 1;
     schedule.changed(now + 42s);
     if (!schedule.dirty(now + 1min, true, request).empty()) return 1;
+    request.roots = {"/a"};
+    request.limits.cache_dirs = 16;
+    schedule.scanned(now);
+    schedule.changed(now + 3s, {false, {"/a/src/f"}});
+    if (schedule.dirty(now + 30s, true, request) != std::set<fs::path>{"/a/src/f"}) return 1;
+    for (size_t i = 0; i < RootChanges::max_paths; ++i)
+        schedule.changed(now + 4s, {false, {fs::path("/a") / std::to_string(i)}});
+    if (!schedule.dirty(now + 30s, true, request).empty()) return 1;
     char path[] = "/tmp/devsweep-changes-XXXXXX";
     if (!mkdtemp(path)) return 1;
     auto root = fs::canonical(path);
@@ -75,9 +83,9 @@ int main() try {
         ChangeFeed feed({a, b});
         wait_for([&] { return feed.active(); });
         std::ofstream(a / "only-here") << "write";
-        wait_for([&] { return feed.take().roots == std::set<fs::path>{a}; });
+        wait_for([&] { return feed.take().paths.contains(a / "only-here"); });
         std::ofstream(b / "only-there") << "write";
-        wait_for([&] { return feed.take().roots == std::set<fs::path>{b}; });
+        wait_for([&] { return feed.take().paths.contains(b / "only-there"); });
     }
     fs::remove_all(root);
     return 0;

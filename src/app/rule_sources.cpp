@@ -45,9 +45,9 @@ std::optional<PackageManifest> read_manifest(std::string_view source) {
 }
 
 std::unique_ptr<InventoryRules> RuleSource::create(const RuleFactory& factory,
-                                                   const std::stop_token& stop) const {
+                                                   const std::stop_token& stop, unsigned kib) const {
     if (!error.empty()) throw std::runtime_error(error);
-    auto runtime = factory(code, stop);
+    auto runtime = factory(code, stop, kib);
     if (!runtime) throw std::runtime_error("Missing Lua detector");
     if (manifest && runtime->plugin != manifest->plugin)
         throw std::runtime_error("Plugin identity does not match package manifest");

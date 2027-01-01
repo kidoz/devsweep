@@ -724,6 +724,39 @@ class Plugins(Fixture):
 
 @unittest.skipIf(disabled, "built without Lua")
 class LuaRules(Fixture):
+    def test_shared_marker_index_and_fresh_tables(self):
+        other = self.home / "other.lua"
+        other.write_text("""
+        return {markers={"site.toml"}, detect=function(d)
+          if d.name=="assets" and d.parent_files["site.toml"] then return "Other" end
+        end}
+        """)
+        self.script.write_text("""
+        local names = {}
+        for i=1,31 do names[i]="other"..i end
+        names[32]="site.toml"
+        return {markers=names, detect=function(d)
+          if d.parent_files.injected then return "Leaked" end
+          d.parent_files.injected=true
+          if d.name==".output" and d.parent_files["site.toml"] then return "Shared" end
+        end}
+        """)
+        result = self.invoke("--rules", other)
+        self.assertCountEqual(
+            [r["kind"] for r in result["resources"]], ["Lua: Shared", "Lua: Other"]
+        )
+
+    def test_lower_scan_memory_limit(self):
+        self.script.write_text("""
+        return {markers={}, detect=function(d)
+          local value="x"
+          for i=1,17 do value=value..value end
+        end}
+        """)
+        self.assertEqual(self.invoke()["errors"], 0)
+        result = self.invoke("--lua-memory-kib", "64", status=1)
+        self.assertIn("memory limit", " ".join(result["issues"]))
+
     def test_measure_identity_and_inspection(self):
         nested = self.output / "generated"
         (nested / "data").write_bytes(b"x" * 100)
