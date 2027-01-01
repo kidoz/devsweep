@@ -1,6 +1,6 @@
 # Lua inventory plugins
 
-DevSweep 0.7.0 supports Lua inventory API versions 1 and 2. Version 2 adds provider metadata, typed options, structured findings and an optional automated test. Existing [version 1 rules](../how-to/inventory-rules.md) keep their string result and single-argument detector. An omitted `api_version` selects version 1. Use the integer `2` for a plugin.
+DevSweep 0.9.0 supports Lua inventory API versions 1 and 2. Version 2 adds provider metadata, typed options, structured findings and an optional automated test. Existing [version 1 rules](../how-to/inventory-rules.md) keep their string result and single-argument detector. An omitted `api_version` selects version 1. Use the integer `2` for a plugin.
 
 ## Run the example
 
@@ -85,7 +85,7 @@ In **Rules**, enter overrides and click **Save options**. It validates the selec
 
 ## Example package library
 
-The following packages are included with the documentation. Each checks both the project and the output folder. Try `devsweep plugins validate docs/examples/packages/*.lua` before selecting examples. All findings are inspect-only.
+Version 1.1.0 of each example package opts into incremental detection and requires DevSweep 0.8.0 or later. Existing 1.0.0 installations continue to work. Use `devsweep plugins update docs/examples/packages/static.lua` to opt in with an installed static site detector. Roll back to 1.0.0 before running that package on an older host. Each checks both the project and the output folder. Try `devsweep plugins validate docs/examples/packages/*.lua` before selecting examples. All findings are inspect-only.
 
 | Package | Project file | Output folder | Required inside |
 |---|---|---|---|
@@ -166,7 +166,9 @@ Return a nonempty `summary` and optionally a `recommendation`. Each value accept
 
 API v1 rules and API v2 plugins can add `incremental = true` to the returned table. Use it only when each detection depends entirely on its directory name, marker sets and configured parameters. Detectors that count previous calls or retain state between calls must omit the field or set it to `false`. See the [site example](../examples/plugins/site.lua).
 
-When every active detector opts in, automatic desktop refreshes can reuse unchanged subdirectories. Marker changes invalidate the parent and its dependent children. Script edits, selection changes and parameter changes force fresh detection. The scanner rebuilds report totals from all findings, including reused ones. Within a walk, detectors that opt in can reuse a previous answer for identical inputs. A plain CLI scan keeps up to 256 decisions per root across the selected rules and releases them before moving to the next root. Stateful detectors still receive every call. The desktop caches up to 4,096 decisions across roots and rules, bounded by the directory cache setting. Keys include the directory name and the file and directory marker sets for both the current directory and its parent. Matches and misses can both be reused. A refresh with all inputs cached can skip creating the detection interpreter. Reports still run in a fresh interpreter. Profiling counts only calls actually made. Manual scans visit the full tree and start with an empty decision cache. The decision cache stays in memory and expires when the window closes.
+Run `devsweep plugins validate` to see **Incremental** or **Full scan** for each enabled detector. Successful JSON entries expose the same choice as the boolean `incremental`. The starter from `plugins init` opts in. Remove the flag if you add stateful behavior.
+
+When every active detector opts in, automatic desktop refreshes can reuse unchanged subdirectories. Marker changes invalidate the parent and its dependent children. Script edits, selection changes and parameter changes force fresh detection. The scanner rebuilds report totals from all findings, including reused ones. Within a walk, detectors that opt in can reuse a previous answer for identical inputs. A plain CLI scan keeps up to 256 decisions per root across the selected rules and releases them before moving to the next root. Stateful detectors still receive every call. The desktop caches up to 4,096 decisions across roots and rules, bounded by the directory cache setting. Keys include the directory name and the file and directory marker sets for both the current directory and its parent. The cache stores only a key and an empty pointer for misses. When a refresh adds an input, it copies only the affected group of decisions. A refresh with all inputs cached can skip creating the detection interpreter. Reports still run in a fresh interpreter. Profiling counts only calls actually made. Manual scans visit the full tree and start with an empty decision cache. The decision cache stays in memory and expires when the window closes.
 
 ## Test a plugin
 

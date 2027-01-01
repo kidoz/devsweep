@@ -6,10 +6,10 @@ See the [documentation](docs/README.md) and [changelog](CHANGELOG.md).
 
 ## Local release packages
 
-The local 0.7.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
+The local 0.9.0 packages target Apple silicon on macOS 26 or newer and Debian 13 with Wayland on ARM64 and x86-64. Verify the files with `shasum -a 256 -c SHA256SUMS` from the directory containing all three packages.
 
 - **macOS** — Extract the ZIP and open `DevSweep/DevSweep.app`. Run the CLI from `DevSweep/DevSweep.app/Contents/MacOS/devsweep`. This local build is ad-hoc signed. Developer ID signing and notarization are still required for public distribution. Gatekeeper can block downloaded copies.
-- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.7.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
+- **Debian** — Choose the package matching `dpkg --print-architecture` and run `sudo apt install ./devsweep_0.9.0_$(dpkg --print-architecture).deb`. Launch DevSweep from the desktop menu or run `devsweep-desktop` in a Wayland session. The CLI is `/usr/bin/devsweep`.
 
 Start with a project folder and inspect the results. Only enable Cargo metadata for projects you trust. Docker volumes are protected even when unattached. Read the cleanup rules below before confirming a plan.
 
@@ -49,7 +49,7 @@ The dashboard watches project roots with FSEvents on macOS and inotify on Linux.
 
 With built-in project detection, automatic refresh can reuse unchanged roots and subdirectories, even within a single large output like `node_modules`. DevSweep keeps a bounded set of directory summaries in memory. A changed project marker or lockfile also invalidates dependent siblings. Roots containing hard-linked files skip subdirectory caching to avoid double counting.
 
-On startup with one project root and built-in detection, the dashboard can display the last complete [SQLite inventory](docs/reference/local-state.md#history) while the live scan runs. Rows marked **Cached** show previous allocations. They cannot be selected for cleanup or pinning. On restart the [directory index](docs/reference/local-state.md#history) helps choose a read strategy for large folders. Every file is still checked for changes made while the window was closed. Use **Performance** to see elapsed scan time, newly visited entries per second, peak process memory, SQLite write time and how many entries, manifests and Lua decisions were reused. The same dialog controls worker count, rate, Lua heap, cache size, background priority and adaptive mode for this window. Applying changes starts a fresh scan when a folder is open.
+On startup with one project root and built-in detection, the dashboard can display the last complete [SQLite inventory](docs/reference/local-state.md#history) while the live scan runs. Rows marked **Cached** show previous allocations. They cannot be selected for cleanup or pinning. On restart the [directory index](docs/reference/local-state.md#history) helps choose a read strategy for large folders. On macOS, large Node projects on local APFS can reuse measurements for unchanged folders after replaying events from the previous session. Linux starts with a full walk. Use **Performance** to see elapsed scan time, newly visited entries per second, peak process memory, SQLite write time and how many entries, manifests and Lua decisions were reused. The same dialog controls worker count, rate, Lua heap, cache size, background priority and adaptive mode for this window. Applying changes starts a fresh scan when a folder is open.
 
 Manual scans, Lua rules without [incremental detection](docs/reference/lua-plugins.md#incremental-detection), external providers, lost events, more than 256 pending paths and changes to root identities require a full walk. Project-only scans with active watches reconcile every six hours. External providers or unavailable watches retain a 30-minute interval. Linux falls back to timed refresh if it cannot watch the tree within 8,192 directories or the OS watch limit.
 
@@ -127,11 +127,11 @@ devsweep clean ROOT --trust-cargo --select /absolute/path/to/target/debug
 
 Replace `ROOT` with a directory containing the projects. Repeat `--select` for several items and use the physical path or full image ID shown in the inventory. Use `--caches` or `--docker` on the preview and clean commands to include those providers. Tool calls time out after 10 seconds by default. Override with `--timeout-ms N`.
 
-Use these options with `devsweep scan` or when launching `devsweep-desktop`. They apply to the current invocation. To reduce activity on a single volume, set a scan rate. The worker count only affects scans across volumes.
+Use these options with `devsweep scan` or when launching `devsweep-desktop`. They apply to the current invocation. To reduce activity on a single volume, set a scan rate. On Linux, using one worker also keeps metadata lookups serial on a single volume.
 
 | Option | Default | Scope |
 |---|---|---|
-| `--scan-workers N` | 2 | Allow 1 or 2 workers. Each volume has one walker. On Linux a single volume can use the spare worker for slow metadata reads in batches of up to 256 files. Use 1 for lower CPU demand. Background and paced scans keep these lookups serial. |
+| `--scan-workers N` | 2 | Allow 1 or 2 workers. Each volume has one walker. On Linux a single volume can use the spare worker for slow metadata reads in batches of up to 256 files. The extra worker checks CPU affinity and Linux pressure metrics once a second when needed. It pauses parallel reads when the 10-second CPU or I/O stall average reaches 20% or 10% respectively. Use 1 for lower CPU demand. Background and paced scans keep these lookups serial. |
 | `--scan-rate N` | 0 | Pace project and cache walks at up to 1,000,000 entries per second across workers. Zero disables pacing. Small batches can briefly exceed the requested rate. |
 | `--scan-background` | Off | Run filesystem walks on dedicated low-priority threads. Uses background QoS on macOS and requests nice 10 and idle I/O on Linux. Scheduler support varies. |
 | `--scan-adaptive` | Off | Sample one-minute system load once a second. At 0.75 load per logical CPU, cap traversal at 20,000 entries/s. At 1.0, cap it at 5,000. A lower explicit rate always wins. |
@@ -186,6 +186,8 @@ Meson runs detector fixtures, JSON report and diagnostics checks, native filesys
 
 - The normal Docker tests simulate engine responses. For a live local engine, run `python3 tests/live_docker.py ui/devsweep` separately after Meson finishes. The test creates a labeled image, an empty volume and a container it never starts. It checks protection of the volume and a newly referenced image, then confirms removal of the isolated image and clears its own fixtures. Cleanup tests share the same per-user lock as the application.
 - Under Wayland, run `dbus-run-session -- /usr/bin/python3 tests/atspi.py ui/devsweep-desktop` with AT-SPI, PyGObject and its Atspi bindings installed. This tests the live accessibility tree, focus and a filter action in a private bus session.
+- Run `python3 tests/upgrade.py OLD_CLI NEW_CLI OLD_STATIC NEW_STATIC` with the 0.7.0 and 0.9.0 executables and their respective `docs/examples/packages/static.lua` files. The test uses a temporary home directory and verifies saved options, SQLite history, an incremental plugin update and rollback before opening the profile in the older CLI again.
+- Run `python3 tests/project_benchmark.py OLD_CLI NEW_CLI PROJECT` on an idle project to compare median elapsed and CPU time over seven paired runs. Add `--rules docs/examples/packages/static.lua` to include embedded Lua. The script uses isolated homes and checks the inventory on every run, excluding timestamps and volume statistics.
 - Run `meson test -C out --benchmark --verbose` to compare a one-file refresh with a full scan across 64 directories of 500 files each. After a warm-up, the benchmark checks seven pairs for matching results, at least 70% lower median scan time before history writes and cancellation within 250 ms. It compares the default scan with a single-worker reference, checking result parity and failing if the median traversal exceeds the reference by more than both 35% and 3 ms. It also reports end-to-end latency, SQLite write time and startup preview latency. A slow history commit can reduce the end-to-end gain. Results depend on tree shape, disk speed and system load.
 - Run `python3 tests/million.py out/devsweep` on a machine with room for one million temporary entries to check mid-scan cancellation, the final entry count and peak RSS below 128 MiB. Add `--millions 5` for five million files or choose any whole number from 1 to 10. Use `python3 tests/million.py out/devsweep --millions 10 --mixed` to check ten million files across Node, Gradle, Maven and .NET projects. The test verifies each output path, project type, logical size and inspection status. Add `--background` to test low-priority walks. Allow enough inodes and disk space for the fixture and its metadata.
 
@@ -203,7 +205,7 @@ meson test -C out/release-build --print-errorlogs
 python3 packaging/package.py out/release-build out/release
 ~~~
 
-Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.7.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
+Package before purging extracted wrap sources so their license notices are available. The script stages copies of the executables and the private NodalKit library. Verify the extracted macOS app with `codesign --verify --deep --strict DevSweep/DevSweep.app`. For Debian, inspect dependencies with `dpkg-deb -f devsweep_0.9.0_arm64.deb Depends` and check the installed files with `dpkg -V devsweep`. Run the inventory, rule and workflow scripts against the packaged CLI.
 
 ### Prepare a new version
 

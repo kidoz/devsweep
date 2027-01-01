@@ -31,7 +31,11 @@ For Node projects the optional `node_cache` stores up to 4,096 paths, file ident
 
 After a complete built-in walk of a single root, `directory_hints` indexes up to 4,096 directories containing at least 16 direct regular files on macOS or 64 on Linux. It stores the project root, relative directory name, inode and recording time for up to 30 days. The desktop applies a hint only after finding the same directory under the verified root. Linux samples lookup latency over 16 consecutive ordinary files instead of 64 before deciding whether to split work. macOS can start bulk enumeration earlier. A stale hint can affect scheduling only. Hints never supply file sizes or skip traversal. Set `--scan-cache-dirs 0` to disable the index.
 
-Changes can occur while DevSweep is closed. Every startup runs a fresh walk. Cached rows have no cleanup actions, and the scan never uses their sizes to verify current files.
+On macOS the desktop can reuse measurements for inspection-only Node output during startup. This requires one watched project on local APFS, built-in detection and the private state directory on the same volume outside the project. The index covers up to 4,096 flat folders containing at least 64 ordinary files each. At least 262,144 files must qualify in total to justify replay overhead. Hard links, unsafe entries and incomplete walks prevent reuse of affected measurements.
+
+The `node_leaves` table records relative paths, inodes, counts, sizes, fingerprints and latest timestamps. A complete walk saves a `node_checkpoints` entry for the root with its identity, boot and journal identifiers and the event position captured before scanning. Checkpoints expire after six hours. At startup DevSweep replays FSEvents, creates a temporary file in `~/.devsweep` after the historical events arrive, waits for its notification and removes the file. Changed paths are rescanned. A changed identity, lost events, more than 256 paths or a replay timeout of 300 ms triggers a full walk. Setting `--scan-cache-dirs 0` disables this feature.
+
+Linux starts with a full walk. Manual rescans also walk the tree. Cached preview rows have no cleanup actions. Restart measurements never authorize cleanup. Unchanged scheduling hints and manifest flags are renewed after one day instead of being rewritten on every full scan.
 
 ## Uninstall behavior
 

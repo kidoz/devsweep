@@ -1,6 +1,6 @@
 # Write and validate Lua inventory rules
 
-DevSweep 0.7.0 can report project output folders that its built-in detectors do not recognize. A rule can label a directory for inspection. Only DevSweep measures it, assigns ownership and decides which native operations are available. Custom findings have no cleanup action or recovery estimate.
+DevSweep 0.9.0 can report project output folders that its built-in detectors do not recognize. A rule can label a directory for inspection. Only DevSweep measures it, assigns ownership and decides which native operations are available. Custom findings have no cleanup action or recovery estimate.
 
 For named providers, typed parameters, classification, scores and automated tests, see [Lua inventory plugins](../reference/lua-plugins.md).
 
@@ -69,7 +69,7 @@ Each scan reads each selected file once, including rescans and the inventory pha
 
 `devsweep rules validate [FILE ...]` checks specific files or defaults to enabled files in the user directory. Use `--user-rules` to include that directory alongside named files. Validation loads each script and calls its detector on a synthetic directory named `sample`, first with empty marker tables and then with all declared markers present. These probes catch common errors without scanning a project or saving settings. Test actual project layouts separately to cover other branches.
 
-With `--json`, the report has type `rules`, the supported `api_version`, an overall `valid` flag and an ordered `rules` array with `path`, `valid` and `error` for each file. Validation exits with 0 for success, 1 for any failed check or 2 for a usage error, unavailable collection or disabled Lua runtime. `--log-json` emits a separate event on standard error without file paths.
+With `--json`, the report has type `rules`, the supported `api_version`, an overall `valid` flag and an ordered `rules` array with `path`, `valid` and `error` for each file. Successful checks also report `incremental` for each detector. Validation exits with 0 for success, 1 for any failed check or 2 for a usage error, unavailable collection or disabled Lua runtime. `--log-json` emits a separate event on standard error without file paths.
 
 ## Rule API version 1
 
