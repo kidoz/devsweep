@@ -49,7 +49,7 @@ jobs:
         run: |
           meson subprojects download json-c sqlite3 nodalkit
           meson setup out --buildtype=release --wrap-mode=nodownload -Dwerror=true -Ddesktop=enabled -Dhistory=enabled
-          PKG_CONFIG_PATH="$PWD/out/meson-uninstalled" pkg-config --exact-version=0.9.1 nodalkit-uninstalled
+          PKG_CONFIG_PATH="$PWD/out/meson-uninstalled" pkg-config --exact-version=0.10.0 nodalkit-uninstalled
           meson test -C out 'sdk consumer' --print-errorlogs
       - run: |
           meson compile -C out
