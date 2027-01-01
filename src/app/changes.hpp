@@ -1,6 +1,7 @@
 #pragma once
 #include "core.hpp"
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -27,6 +28,7 @@ class ChangeSource {
   public:
     virtual ~ChangeSource() = default;
     virtual bool active() const = 0;
+    virtual void synchronize_startup(const std::stop_token&) {}
     virtual bool changed() = 0;
     virtual RootChanges take() { return {changed(), {}}; }
 };
@@ -81,6 +83,9 @@ class ChangeFeed final : public ChangeSource {
     std::atomic_bool ready{};
     std::mutex guard;
     RootChanges pending;
+    std::condition_variable_any registered;
+    bool reconcile_on_ready{};
+    void watching();
     std::vector<fs::path> watched;
     void mark(const fs::path* path = nullptr);
     std::jthread worker;
@@ -89,6 +94,7 @@ class ChangeFeed final : public ChangeSource {
   public:
     explicit ChangeFeed(std::vector<fs::path>);
     bool active() const override { return ready.load(); }
+    void synchronize_startup(const std::stop_token&) override;
     bool changed() override { return bool(take()); }
     RootChanges take() override {
         std::lock_guard lock(guard);

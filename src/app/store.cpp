@@ -274,6 +274,8 @@ struct Database {
             run("CREATE INDEX IF NOT EXISTS findings_scan ON findings(scan)");
             run("CREATE TABLE IF NOT EXISTS node_cache(path TEXT PRIMARY KEY,stamp TEXT,"
                 "flags INTEGER,ts INTEGER)");
+            run("CREATE TABLE IF NOT EXISTS directory_hints(root TEXT,relative TEXT,"
+                "inode TEXT,ts INTEGER,PRIMARY KEY(root,relative))");
             prune();
         } catch (...) {
             sqlite3_close(db);
@@ -286,6 +288,7 @@ struct Database {
     }
     void prune() {
         last_prune = std::chrono::steady_clock::now();
+        run("DELETE FROM directory_hints WHERE ts<strftime('%s','now','-30 days')");
         run("DELETE FROM node_cache WHERE ts<strftime('%s','now','-30 days')");
         run("DELETE FROM inventory_cache WHERE scan IN (SELECT id FROM scans WHERE "
             "ts<strftime('%s','now','-30 days'))");
@@ -325,6 +328,33 @@ void insert_snapshot(Database& db, const Snapshot& s) {
         const auto& root = s.summaries.begin()->second.identity;
         db.run("INSERT OR REPLACE INTO inventory_cache VALUES(?,?,?,?)",
                {root.root.string(), std::to_string(root.volume), std::to_string(root.inode), id});
+        // Persist only wide directories during complete walks. Watched
+        // refreshes should not rewrite a large index for a single edit.
+        if (!s.reused_directories) {
+            db.run("DELETE FROM directory_hints WHERE root=?", {root.root.string()});
+            const auto& index = s.summaries.begin()->second.index;
+            if (index) {
+                Statement save(db.db, "INSERT INTO directory_hints VALUES(?,?,?,strftime('%s','now'))");
+                size_t saved = 0;
+#ifdef __APPLE__
+                // Bulk reads also help file-heavy directories below the
+                // default 1 KiB directory-size cutoff on APFS.
+                constexpr size_t minimum_files = 16;
+#else
+                constexpr size_t minimum_files = 64;
+#endif
+                for (const auto& [relative, dir] : *index) {
+                    if (dir.regular_files < minimum_files ||
+                        root.root.native().size() + relative.size() > 1024)
+                        continue;
+                    save.run({root.root.string(), relative, std::to_string(dir.inode)});
+                    if (++saved == 4096) break;
+                }
+                if (saved)
+                    db.run("DELETE FROM directory_hints WHERE rowid IN (SELECT rowid FROM "
+                           "directory_hints ORDER BY rowid DESC LIMIT -1 OFFSET 4096)");
+            }
+        }
         if (!s.node_evidence.empty()) {
             Statement save(db.db,
                            "INSERT OR REPLACE INTO node_cache VALUES(?,?,?,strftime('%s','now'))");
@@ -493,7 +523,27 @@ std::shared_ptr<const Snapshot> LocalStore::cached_inventory(const ScanRequest& 
                                                   NodeEvidence{std::move(stamp), unsigned(flags)});
             }
         }
-        if (rc == SQLITE_DONE && !result->rows.empty()) return result;
+        if (rc != SQLITE_DONE || result->rows.empty() || stop.stop_requested()) return {};
+        // Old databases lack this optional table. These relative keys are
+        // compared only with names found by the walker, never opened.
+        stmt.reset();
+        const char* hints = "SELECT relative,inode FROM directory_hints WHERE root=? "
+                            "AND ts>=strftime('%s','now','-30 days') LIMIT ?";
+        if (sqlite3_prepare_v2(raw, hints, -1, &query, nullptr) == SQLITE_OK) {
+            stmt.reset(query);
+            if (bind(1, root.native()) && sqlite3_bind_int(query, 2, int(limit)) == SQLITE_OK) {
+                while (sqlite3_step(query) == SQLITE_ROW) {
+                    if (stop.stop_requested()) return {};
+                    auto key = column(0), inode = column(1);
+                    std::uint64_t number{};
+                    auto end = inode.data() + inode.size();
+                    auto [ptr, error] = std::from_chars(inode.data(), end, number);
+                    if (error == std::errc{} && ptr == end && !key.empty() && key.size() <= 1024)
+                        result->wide_directories.emplace(std::move(key), number);
+                }
+            }
+        }
+        return result;
     } catch (const std::exception&) {
         // A missing, old, busy or inaccessible cache never blocks live discovery.
         return {};

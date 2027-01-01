@@ -65,6 +65,7 @@ int main() try {
         if (internal_change(relevant)) return 1;
     {
         ChangeFeed feed({root});
+        feed.synchronize_startup({});
         wait_for([&] { return feed.active(); });
         auto observed = [&](const fs::path& path) {
             auto delta = feed.take();

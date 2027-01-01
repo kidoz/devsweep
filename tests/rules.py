@@ -993,6 +993,34 @@ class LuaRules(Fixture):
         self.assertEqual(row["kind"], "Cargo")
         self.assertFalse(row["eligible"])
 
+    def test_pure_detector_reuses_equal_inputs_within_one_walk(self):
+        for i in range(32):
+            parent = self.root / str(i)
+            (parent / "generated").mkdir(parents=True)
+            (parent / "other").mkdir()
+            if i % 2:
+                (parent / "enabled").touch()
+
+        def run(pure):
+            self.script.write_text(
+                """
+            return {api_version=2,id="repeat",name="Repeated",version="1.0.0",
+              incremental=PURE,markers={"enabled"},detect=function(d)
+              if d.name=="generated" and d.parent_files.enabled then
+                return {label="Generated",classification="Output",score=50}
+              end end}
+            """.replace("PURE", pure)
+            )
+            return self.invoke("--profile-plugins", "--lua-memory-kib", "64")
+
+        reference = run("false")
+        cached = run("true")
+        self.assertEqual(len(cached["resources"]), 16)
+        self.assertEqual(cached["resources"], reference["resources"])
+        slow, fast = (r["plugin_profiles"][0] for r in (reference, cached))
+        self.assertLess(fast["calls"], slow["calls"] // 2)
+        self.assertLessEqual(fast["peak_bytes"], 64 * 1024)
+
     def test_retained_memory_is_bounded_across_calls(self):
         for i in range(80):
             (self.root / str(i)).mkdir()

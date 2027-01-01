@@ -1,6 +1,7 @@
 """Opt-in stress check for traversal, cancellation and peak RSS."""
 
 import argparse
+import json
 import os
 import resource
 import signal
@@ -10,14 +11,26 @@ import tempfile
 import time
 from pathlib import Path
 
+LAYOUTS = (
+    ("package.json", "node_modules", "Node"),
+    ("build.gradle", "build", "Gradle"),
+    ("pom.xml", "target", "Maven"),
+    ("project.csproj", "bin", ".NET"),
+)
 
-def populate(root, millions):
+
+def layout(group, mixed):
+    return LAYOUTS[group % len(LAYOUTS) if mixed else 0]
+
+
+def populate(root, millions, mixed=False):
     for group in range(millions):
         project = root / str(group)
         project.mkdir()
-        (project / "package.json").write_text("{}", encoding="utf-8")
+        marker, output, _ = layout(group, mixed)
+        (project / marker).write_text("{}", encoding="utf-8")
         for i in range(1000):
-            folder = project / "node_modules" / str(i)
+            folder = project / output / ("classes" if i == 0 else str(i))
             folder.mkdir(parents=True)
             directory = os.open(folder, os.O_RDONLY)
             try:
@@ -33,7 +46,7 @@ def populate(root, millions):
                 os.close(directory)
 
 
-def verify(cli, root, home, millions, background):
+def verify(cli, root, home, millions, background, mixed=False):
     env = dict(os.environ, HOME=str(home))
     command = [cli, "scan", root, "--progress"]
     if background:
@@ -53,13 +66,22 @@ def verify(cli, root, home, millions, background):
         assert process.returncode == 1 and "Interrupted" in output, output
     start = time.monotonic()
     result = subprocess.run(
-        command, env=env, capture_output=True, check=True, text=True
+        [*command, "--json"], env=env, capture_output=True, check=True, text=True
     )
     elapsed = time.monotonic() - start
     entries = millions * 1_001_003
-    assert f"{millions} matches." in result.stdout, result.stdout
-    assert result.stderr.splitlines()[-1].strip() == f"Finished {entries}", (
-        result.stderr[-200:]
+    report = json.loads(result.stdout)
+    assert report["entries"] == entries, report
+    assert not report["errors"] and not report["interrupted"], report
+    assert len(report["resources"]) == millions, report
+    expected = {}
+    for group in range(millions):
+        _, output, kind = layout(group, mixed)
+        expected[str(Path(root).resolve() / str(group) / output)] = kind
+    assert {row["path"]: row["kind"] for row in report["resources"]} == expected
+    assert all(
+        not row["partial"] and not row["eligible"] and row["logical_bytes"] == 0
+        for row in report["resources"]
     )
     rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     mib = rss / (1024**2 if sys.platform == "darwin" else 1024)
@@ -75,12 +97,19 @@ def main():
     parser.add_argument("cli", type=Path)
     parser.add_argument("--millions", type=int, choices=range(1, 11), default=1)
     parser.add_argument("--background", action="store_true")
+    parser.add_argument(
+        "--mixed",
+        action="store_true",
+        help="Cycle Node, Gradle, Maven and .NET layouts",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "projects"
         root.mkdir()
-        populate(root, args.millions)
-        verify(args.cli.absolute(), root, tmp, args.millions, args.background)
+        populate(root, args.millions, args.mixed)
+        verify(
+            args.cli.absolute(), root, tmp, args.millions, args.background, args.mixed
+        )
 
 
 if __name__ == "__main__":

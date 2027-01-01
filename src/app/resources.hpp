@@ -17,6 +17,7 @@ struct RefreshHint {
     const Snapshot* previous{};
     std::set<fs::path> dirty;
     const NodeIndex* manifests{};
+    const DirectoryHints* wide{};
 };
 class InventoryService {
   public:

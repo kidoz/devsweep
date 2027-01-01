@@ -55,6 +55,7 @@ std::shared_ptr<const Snapshot> Session::scan_shared(ScanRequest req, const std:
         preview = services.history.cached_inventory(req, stop);
         if (preview) {
             hint.manifests = &preview->node_evidence;
+            hint.wide = &preview->wide_directories;
             if (sink) sink({0, "Cached inventory", 0, {}, preview});
         }
     }

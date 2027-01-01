@@ -421,8 +421,10 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         if (rule_feed) rule_feed->changed();
         schedule.scanned(services.now(), dirty.empty());
         chosen.clear();
-        launch([this, req = opts.request, dirty = std::move(dirty)](const std::stop_token& token,
-                                                                    const EventSink& sink) {
+        auto* startup = data->generation ? nullptr : feed.get();
+        launch([this, startup, req = opts.request,
+                dirty = std::move(dirty)](const std::stop_token& token, const EventSink& sink) {
+            if (startup) startup->synchronize_startup(token);
             auto result = services.session.scan_shared(req, token, sink, dirty);
             return [s = std::move(result)](Controller& c) mutable { c.show(std::move(s)); };
         });
@@ -449,6 +451,9 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                 "Process peak  " + decimal(double(stats.peak_rss) / 1048576) + " MiB  •  History  " +
                 (data->providers.contains("History") ? "unavailable"
                                                      : decimal(stats.history_ms) + " ms")));
+            if (stats.directory_hints)
+                content->append(
+                    nk::Label::create("Directory read hints  " + std::to_string(stats.directory_hints)));
             content->append(nk::Label::create("Reused " + std::to_string(stats.reused_entries) + " of " +
                                               std::to_string(data->entries) + " entries  •  " +
                                               std::to_string(stats.manifest_hits) + " manifests  •  " +
@@ -1017,8 +1022,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         connections.emplace_back(window.on_close_requested().connect([this] { app.quit(); }));
         controls();
         if (!opts.request.roots.empty()) {
-            scan();
             start_monitor();
+            scan();
         }
         (void)app.event_loop().set_interval(1min, [weak = weak_from_this()] {
             if (auto c = weak.lock(); c && !c->busy) c->title();

@@ -29,7 +29,7 @@ struct RuleCache {
         std::optional<PluginIdentity> plugin;
         std::map<std::string, Parameter> parameters;
         bool reporting{};
-        std::map<Input, Detection> results;
+        std::map<Input, Detection, std::less<>> results;
     };
     std::vector<std::shared_ptr<const Detector>> detectors;
     size_t hits{}, deferred{};
@@ -72,18 +72,16 @@ class CachedDetector final : public InventoryRules {
     Bytes peak_bytes() const override { return runtime ? runtime->peak_bytes() : 0; }
     bool cache_hit() const override { return hit; }
     Detection detect(std::string_view name, RuleMarkers here, RuleMarkers parent) override {
-        RuleCache::Input key{std::string(name), here.files, here.directories, parent.files,
-                             parent.directories};
+        // Borrow the basename for lookup. Only new retained keys own it.
+        const auto key =
+            std::tuple{name, here.files, here.directories, parent.files, parent.directories};
         const auto& saved = cache.detectors[slot];
         hit = false;
-        // Full walks execute every detector call, including repeated inputs.
-        if (create) {
-            auto it = saved->results.find(key);
-            if (it != saved->results.end()) {
-                hit = true;
-                ++cache.hits;
-                return it->second;
-            }
+        // Pure detectors can share identical inputs in this walk too.
+        if (auto it = saved->results.find(key); it != saved->results.end()) {
+            hit = true;
+            ++cache.hits;
+            return it->second;
         }
         if (!runtime) {
             --cache.deferred;
@@ -99,7 +97,7 @@ class CachedDetector final : public InventoryRules {
                 changed = std::make_shared<RuleCache::Detector>(*saved);
                 cache.detectors[slot] = changed;
             }
-            changed->results.try_emplace(std::move(key), result);
+            changed->results.try_emplace(RuleCache::Input(key), result);
         }
         return result;
     }
@@ -297,11 +295,12 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                 if (stop.stop_requested()) return;
                 try {
                     previous = 0;
-                    const size_t budget =
-                        sources.empty()
-                            ? 0
-                            : std::min<size_t>(cache_limit, 4096 / s.roots.size()) / sources.size();
-                    auto decisions = reusable && budget ? std::make_shared<RuleCache>() : nullptr;
+                    // A plain CLI walk can reuse pure answers within a root
+                    // without retaining a desktop cache after the walk.
+                    const size_t slots =
+                        reusable ? std::min<size_t>(cache_limit, 4096 / s.roots.size()) : 256;
+                    const size_t budget = sources.empty() ? 0 : slots / sources.size();
+                    auto decisions = budget ? std::make_shared<RuleCache>() : nullptr;
                     auto previous_rules = incremental ? prior->summaries.at(root).decisions : nullptr;
                     RuleSet rules(req.plugin_options, req.profile_plugins);
                     bool independent = true;
@@ -337,6 +336,9 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                         rules.issues.push_back(error);
                     BranchRefresh branches;
                     auto project = control;
+                    // A second metadata worker uses the unused volume slot only.
+                    project.parallel_metadata = work.size() == 1 && req.limits.workers > 1 &&
+                                                !req.limits.background && !project.pace;
                     ManifestCache manifests;
 #ifdef HAVE_SQLITE
                     if (reusable && cache_limit && s.roots.size() == 1 && sources.empty()) {
@@ -347,6 +349,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
 #endif
                     if (reusable && cache_limit && independent && rules.issues.empty()) {
                         branches.limit = cache_limit;
+                        branches.wide = hint.wide;
                         project.branches = &branches;
                         if (incremental) {
                             branches.previous = prior->summaries.at(root).index.get();
@@ -384,17 +387,18 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                     s.issues.insert(s.issues.end(), rules.issues.begin(), rules.issues.end());
                     // A hard-link retry may see fewer entries than the first pass.
                     if (part.entries > previous) visited += part.entries - previous;
+                    if (decisions) s.stats.rule_hits += decisions->hits;
                     if (reusable) {
                         auto& summary = s.summaries.at(root);
                         if (!branches.next.empty())
                             summary.index = std::make_shared<DirectoryIndex>(std::move(branches.next));
                         if (decisions && independent && rules.issues.empty()) {
-                            s.stats.rule_hits += decisions->hits;
                             s.stats.lazy_rules += decisions->deferred;
                             summary.decisions = std::move(decisions);
                         }
                         s.reused_directories += branches.hits;
                         s.stats.reused_entries += branches.reused_entries;
+                        s.stats.directory_hints += branches.hint_hits;
                         s.stats.manifest_hits += manifests.hits;
                         s.node_evidence.merge(manifests.updates);
                         reused_branches.merge(branches.reused);

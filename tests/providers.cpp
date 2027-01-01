@@ -1,5 +1,8 @@
 #include "discovery.hpp"
 #include "registry.hpp"
+#ifdef __linux__
+#include "directory_reader.hpp"
+#endif
 #include <iostream>
 #include <source_location>
 #include <stdexcept>
@@ -19,6 +22,32 @@ template <class F> void reject(F attempt) {
     }
     throw std::runtime_error("Expected provider rejection");
 }
+
+#ifdef __linux__
+// Exercise both halves even on hosts where cached stats stay below the
+// scheduling threshold. A failed lookup must still reach serial fallback.
+void exercise_metadata() {
+    MetadataBatch batch;
+    std::stop_source cancel;
+    batch.open(AT_FDCWD, cancel.get_token());
+    for (int pass = 0; pass < 3; ++pass) {
+        size_t count = 0;
+        for (size_t i = 0; i < 256; ++i)
+            require(batch.append(i % 2 ? "." : ""));
+        require(batch.full());
+        if (pass == 2) cancel.request_stop();
+        auto visit = [&](const char* name, const struct stat* st) {
+            if (count % 2)
+                require(name[0] == '.' && st && S_ISDIR(st->st_mode));
+            else
+                require(!name[0] && !st);
+            ++count;
+        };
+        batch.flush(visit);
+        require(count == (pass == 2 ? 0 : 256));
+    }
+}
+#endif
 
 struct VirtualFiles final : Filesystem {
     const fs::path cache = "/virtual/cache/go-build";
@@ -172,6 +201,9 @@ void exercise_providers() {
 }
 } // namespace
 int main() try {
+#ifdef __linux__
+    exercise_metadata();
+#endif
     exercise_rules();
     exercise_providers();
     std::cout << "In-memory registry, isolation, scope, cancellation and timeout checks passed\n";

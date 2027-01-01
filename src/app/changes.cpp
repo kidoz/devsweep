@@ -78,6 +78,23 @@ bool internal_change(std::string_view path) {
 std::unique_ptr<ChangeSource> native_changes(const std::vector<fs::path>& roots) {
     return std::make_unique<ChangeFeed>(roots);
 }
+// Installation may race the first walk, especially on Linux where every
+// directory needs a watch. Bound the wait on the scan worker. If it expires,
+// cover the registration gap with a complete refresh once watches are live.
+void ChangeFeed::synchronize_startup(const std::stop_token& stop) {
+    std::unique_lock lock(guard);
+    if (!registered.wait_for(lock, stop, std::chrono::milliseconds(20), [this] { return ready.load(); }))
+        reconcile_on_ready = true;
+}
+
+void ChangeFeed::watching() {
+    std::lock_guard lock(guard);
+    if (reconcile_on_ready) pending.add(nullptr);
+    reconcile_on_ready = false;
+    ready = true;
+    registered.notify_all();
+}
+
 void ChangeFeed::mark(const fs::path* path) {
     std::lock_guard lock(guard);
     pending.add(path);
@@ -152,7 +169,7 @@ void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token
     auto queue = dispatch_queue_create("devsweep.changes", DISPATCH_QUEUE_SERIAL);
     FSEventStreamSetDispatchQueue(stream, queue);
     if (FSEventStreamStart(stream)) {
-        ready = true;
+        watching();
         std::mutex mutex;
         std::condition_variable_any cv;
         std::unique_lock lock(mutex);
@@ -230,7 +247,7 @@ void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token
         for (const auto& root : roots) {
             if (!tree.install(AT_FDCWD, root.c_str(), root)) return;
         }
-        ready = true;
+        watching();
         if (reconnecting) mark();
         pollfd event{notify.fd, POLLIN, 0};
         bool rebuild = false;

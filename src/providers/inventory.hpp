@@ -10,7 +10,8 @@ struct BranchRefresh {
     std::set<fs::path> changes;
     DirectoryIndex next;
     std::set<fs::path> reused;
-    size_t hits{}, reused_entries{};
+    size_t hits{}, reused_entries{}, hint_hits{};
+    const DirectoryHints* wide{};
 };
 struct ManifestCache {
     const NodeIndex* previous{};
@@ -23,6 +24,7 @@ struct WalkControl {
     BranchRefresh* branches{};
     size_t report_batch{256};
     ManifestCache* manifests{};
+    bool parallel_metadata{};
 };
 Inventory scan(const fs::path&, const std::stop_token& = {}, WalkControl = {},
                const std::set<fs::path>& excluded = {}, RuleSet* rules = nullptr);

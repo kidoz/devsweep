@@ -171,9 +171,13 @@ struct ScanRequest {
     bool caches{}, docker{}, temporary{}, trust_cargo{};
     std::chrono::milliseconds timeout{10000};
 };
+// Scheduling hints only. These carry no file sizes, actions or authority
+// to skip a subtree after a gap in filesystem notifications.
+using DirectoryHints = std::map<std::string, std::uint64_t, std::less<>>;
 // Only complete, independently countable subtrees can be reused. A measured
 // subtree contributes to its outer finding, excluding the directory itself.
 struct DirectorySummary {
+    size_t regular_files{};
     std::uint64_t inode{};
     size_t entries{}, links{}, mounts{};
     bool measured{}, unsafe{};
@@ -196,7 +200,7 @@ struct NodeEvidence {
 };
 using NodeIndex = std::map<fs::path, NodeEvidence>;
 struct ScanStats {
-    size_t reused_entries{}, manifest_hits{}, rule_hits{}, lazy_rules{};
+    size_t directory_hints{}, reused_entries{}, manifest_hits{}, rule_hits{}, lazy_rules{};
     double scan_ms{}, history_ms{};
     Bytes peak_rss{};
     bool background{};
@@ -204,6 +208,7 @@ struct ScanStats {
 struct Snapshot : Inventory {
     ScanStats stats;
     NodeIndex node_evidence;
+    DirectoryHints wide_directories;
     std::map<fs::path, RootSummary> summaries;
     size_t reused_roots{}, reused_directories{};
     std::vector<std::string> indexed_rules;

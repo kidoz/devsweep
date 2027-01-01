@@ -423,6 +423,13 @@ struct Walker {
         auto* active = frame.active;
         if (control.branches && !frame.candidate && path != root.root) {
             frame.summary = begin_summary(path, here, active);
+            if (auto wide = control.branches->wide) {
+                auto it = wide->find(key(path));
+                if (it != wide->end() && it->second == here.status.st_ino) {
+                    frame.cursor.wide = true;
+                    ++control.branches->hint_hits;
+                }
+            }
         }
         frame.first_row = result.rows.size();
         frame.before = result.errors;
@@ -482,6 +489,7 @@ struct Walker {
                 record(uid, row, st, name, included && in_scope(name, !active));
                 if (candidate) record(uid, *candidate, st, name);
             } else if (S_ISREG(st.st_mode)) {
+                if (frame.summary) ++frame.summary->regular_files;
                 if (st.st_nlink > 1) linked = true;
                 if (!active) markers.file(name);
                 if (rules && !active && !candidate) rules->observe(markers.custom, name, false);
@@ -496,8 +504,9 @@ struct Walker {
         };
         // Classification needs all sibling markers. Inside a measured output
         // we can yield after each batch, reusing the reader buffer for children.
-        auto status = reader.read(frame.dir.get(), frame.here.status, stop, frame.cursor, visit,
-                                  [&] { return active && !children.empty(); });
+        auto status =
+            reader.read(frame.dir.get(), frame.here.status, stop, frame.cursor,
+                        control.parallel_metadata, visit, [&] { return active && !children.empty(); });
         if (status == DirectoryReader::Result::Error) error(path);
         frame.done = status != DirectoryReader::Result::More;
         if (!active && !stop.stop_requested()) {

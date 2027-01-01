@@ -72,7 +72,9 @@ int main() try {
     size_t bytes = 0;
     for (auto& [key, summary] : index)
         bytes += key.size();
-    std::vector<double> full, refresh, preview, scan, incremental_scan, commits;
+    std::vector<double> full, refresh, preview, scan, incremental_scan, commits, serial, automatic;
+    auto one = req;
+    one.limits.workers = 1;
     for (int i = 0; i < 8; ++i) {
 #ifdef TEST_SQLITE
         Application restart;
@@ -80,6 +82,7 @@ int main() try {
         auto cached = restart.history().cached_inventory(req, {});
         auto latency = elapsed(load);
         check(cached && cached->rows.size() == 1 && !cached->generation, "startup preview");
+        check(cached->wide_directories.size() == branches, "persistent directory coverage");
         if (i) preview.push_back(latency);
 #endif
         auto file = modules / std::to_string(i) / "1";
@@ -107,7 +110,19 @@ int main() try {
                   x.entries == y.entries && x.fingerprint == y.fingerprint && x.latest == y.latest &&
                   x.recovery == y.recovery && x.unsafe == y.unsafe && x.evidence == y.evidence,
               "result parity");
+        // Measure the serial reference separately from the active session
+        // so it cannot change the prior generation used for refresh.
+        start = Clock::now();
+        auto single = inventory.discover(one, 1, {}, {});
+        auto single_ms = elapsed(start);
+        check(!single.errors && single.rows.size() == 1 && single.entries == reference->entries &&
+                  single.rows.front().fingerprint == y.fingerprint &&
+                  single.rows.front().logical == y.logical &&
+                  single.rows.front().allocated == y.allocated,
+              "serial parity");
         if (i) {
+            serial.push_back(single_ms);
+            automatic.push_back(reference->stats.scan_ms);
             incremental_scan.push_back(incremental - write);
             scan.push_back(complete - history.write_ms);
             commits.push_back(write);
@@ -129,16 +144,18 @@ int main() try {
     auto delay = elapsed(requested);
     auto repeated = median(refresh), baseline = median(full);
     auto walk = median(scan), update = median(incremental_scan);
+    auto single = median(serial), normal = median(automatic);
     std::cout << "entries=" << first->entries << " full_ms=" << baseline << " refresh_ms=" << repeated
               << " saved_percent=" << 100 * (1 - repeated / baseline) << " cancel_ms=" << delay
-              << " full_scan_ms=" << walk << " refresh_scan_ms=" << update
-              << " history_ms=" << median(commits) << " key_bytes=" << bytes
+              << " full_scan_ms=" << walk << " refresh_scan_ms=" << update << " serial_ms=" << single
+              << " auto_ms=" << normal << " history_ms=" << median(commits) << " key_bytes=" << bytes
               << " absolute_key_bytes=" << bytes + index.size() * (root.native().size() + 1);
     if (!preview.empty()) std::cout << " preview_ms=" << median(preview);
     std::cout << '\n';
     check(cancelled->interrupted && delay < 250, "cancellation exceeded 250 ms");
     if (repeated > 0.30 * baseline)
         std::cout << "End-to-end savings below 70% including history writes\n";
+    check(normal <= single + std::max(3.0, single * 0.35), "metadata scheduling regression");
     check(update <= 0.30 * walk, "scan saved less than 70% before history writes");
     return 0;
 } catch (const std::exception& e) {

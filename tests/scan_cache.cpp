@@ -32,6 +32,14 @@ int main() try {
         std::ofstream(dir / "package.json") << "{}";
         std::ofstream(dir / "node_modules/lib/data") << "one";
     }
+#ifdef __APPLE__
+    constexpr int files = 24;
+#else
+    constexpr int files = 80;
+#endif
+    for (auto name : {"app", "app-ext"})
+        for (int i = 0; i < files; ++i)
+            std::ofstream(root / name / "node_modules/lib" / std::to_string(i)) << "data";
     {
         Application initial;
         require(initial.session().scan_shared(req)->rows.size() == 3);
@@ -45,6 +53,8 @@ int main() try {
     for (const auto& row : cached->rows)
         require(row.partial && !row.action && row.kind == "Node" && !eligible(row, {}));
     require(!session.snapshot().generation);
+    require(cached->wide_directories.size() == 2 &&
+            cached->wide_directories.contains("app/node_modules/lib"));
     auto different = req;
     different.limits.cache_dirs = 2;
     require(!history.cached_inventory(different, {}));
@@ -63,11 +73,15 @@ int main() try {
     require(!cached);
 #endif
     fs::remove(root / "site/package.json");
+    // A replacement at the same relative path must not inherit a read hint.
+    fs::rename(root / "app-ext/node_modules/lib", fixture.home / "removed");
+    fs::create_directory(root / "app-ext/node_modules/lib");
     std::ofstream(root / "app/node_modules/lib/data") << "changed while closed";
     std::ofstream(root / "app-ext/package.json") << R"({"workspaces":[]})";
     auto fresh = session.scan_shared(req);
     require(!fresh->errors && fresh->rows.size() == 2 && !fresh->reused_directories);
 #ifdef TEST_SQLITE
+    require(fresh->stats.directory_hints == 1 && !fresh->stats.reused_entries);
     require(fresh->stats.manifest_hits == 1 && cached->node_evidence.size() == 3);
 #endif
     require(fresh->stats.scan_ms > 0 && fresh->stats.peak_rss > 0);
@@ -129,6 +143,7 @@ int main() try {
     }
     auto base = session.scan_shared(req);
     require(!base->errors && base->plugins.at("site").totals.matches == 2);
+    require(base->stats.rule_hits > 0);
     auto file = root / "app/generated/output";
     std::ofstream(file) << "a longer result";
     auto compare = [&](const fs::path& dirty, bool reuse) {

@@ -15,8 +15,13 @@
 #include <sys/attr.h>
 #include <sys/vnode.h>
 #else
+#include <array>
+#include <chrono>
+#include <cstring>
 #include <linux/stat.h>
+#include <semaphore>
 #include <sys/sysmacros.h>
+#include <thread>
 #endif
 
 namespace devsweep {
@@ -49,8 +54,87 @@ struct OpenDirectoryInfo {
     }
 };
 
+#ifdef __linux__
+// readdir owns its buffer. Copy only a bounded run of regular names and
+// finish every lookup before yielding the descriptor or visiting children.
+class MetadataBatch {
+    struct Entry {
+        char name[256];
+        struct stat status;
+        bool valid;
+    };
+    std::array<Entry, 256> entries;
+    size_t count{};
+    int fd{};
+    std::binary_semaphore start{0}, finished{0};
+    std::stop_token stop;
+    std::jthread worker;
+
+    void lookup(size_t begin, size_t end) {
+        for (auto i = begin; i < end && !stop.stop_requested(); ++i) {
+            auto& e = entries[i];
+            e.valid = fstatat(fd, e.name, &e.status, AT_SYMLINK_NOFOLLOW) == 0;
+        }
+    }
+
+  public:
+    void open(int directory, const std::stop_token& token) {
+        fd = directory;
+        stop = token;
+    }
+    bool append(const char* name) {
+        auto length = std::strlen(name);
+        if (length >= sizeof(entries.front().name)) return false;
+        std::memcpy(entries[count++].name, name, length + 1);
+        return true;
+    }
+    bool full() const { return count == entries.size(); }
+    void flush(auto& visit) {
+        if (!count) return;
+        if (count >= 64 && !worker.joinable()) {
+            try {
+                worker = std::jthread([this] {
+                    for (;;) {
+                        start.acquire();
+                        if (!count) return;
+                        lookup(0, count / 2);
+                        finished.release();
+                    }
+                });
+            } catch (const std::system_error&) {
+                // A thread quota must not prevent a complete serial walk.
+            }
+        }
+        if (count >= 64 && worker.joinable()) {
+            start.release();
+            lookup(count / 2, count);
+            finished.acquire();
+            if (stop.stop_requested()) {
+                count = 0;
+                return;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                auto& e = entries[i];
+                visit(e.name, e.valid ? &e.status : nullptr);
+            }
+        } else {
+            for (size_t i = 0; i < count; ++i)
+                visit(entries[i].name, nullptr);
+        }
+        count = 0;
+    }
+    ~MetadataBatch() {
+        count = 0;
+        if (worker.joinable()) start.release();
+    }
+};
+#endif
+
 // A batch ends before descending, so one buffer serves the whole walk.
 class DirectoryReader {
+#ifdef __linux__
+    std::unique_ptr<MetadataBatch> batch;
+#endif
 #ifdef __APPLE__
     static constexpr size_t capacity = 64UL * 1024;
     std::unique_ptr<char[]> buffer;
@@ -127,13 +211,15 @@ class DirectoryReader {
   public:
     enum class Result : std::uint8_t { More, Done, Error };
     struct Cursor {
+        bool wide{};
         enum class Mode : std::uint8_t { Initial, Bulk, Single } mode = Mode::Initial;
     };
     Result read(DIR* dir, const struct stat& here, const std::stop_token& stop, Cursor& cursor,
-                auto visit, auto yield) {
+                bool parallel, auto visit, auto yield) {
 #ifdef __APPLE__
+        (void)parallel;
         // A cursor belongs to one open descriptor. Never replay a partial bulk read.
-        if (here.st_size >= 1024 && cursor.mode != Cursor::Mode::Single) {
+        if ((cursor.wide || here.st_size >= 1024) && cursor.mode != Cursor::Mode::Single) {
             if (!buffer) buffer = std::make_unique<char[]>(capacity);
             struct attrlist attrs{};
             attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
@@ -157,13 +243,47 @@ class DirectoryReader {
         }
 #else
         (void)here;
-        (void)cursor;
+        // Cheap cached metadata is faster serially. Sample a contiguous run
+        // before spending the spare worker slot. A known wide directory
+        // needs a shorter sample, but still gets a live latency check.
+        const unsigned sample = cursor.wide ? 16 : 64;
+        unsigned regular = 0;
+        bool split = false;
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point started{};
 #endif
         while (!stop.stop_requested()) {
             errno = 0;
             auto entry = readdir(dir);
-            if (!entry) return errno == 0 ? Result::Done : Result::Error;
+            if (!entry) {
+                auto result = errno == 0 ? Result::Done : Result::Error;
 #ifdef __linux__
+                if (split) batch->flush(visit);
+#endif
+                return result;
+            }
+#ifdef __linux__
+            if (parallel) {
+                bool file = entry->d_type == DT_REG && entry->d_name[0] != '.';
+                if (!file) regular = 0;
+                if (file && !split) {
+                    if (!regular) started = Clock::now();
+                    if (regular++ == sample) {
+                        split = Clock::now() - started >= std::chrono::microseconds(3 * sample);
+                        if (split) {
+                            if (!batch) batch = std::make_unique<MetadataBatch>();
+                            batch->open(dirfd(dir), stop);
+                        }
+                    }
+                }
+                if (split) {
+                    if (file && batch->append(entry->d_name)) {
+                        if (batch->full()) batch->flush(visit);
+                        continue;
+                    }
+                    batch->flush(visit);
+                }
+            }
             // Link targets are never inspected. DT_UNKNOWN still uses fstatat.
             if (entry->d_type == DT_LNK) {
                 struct stat link{};
