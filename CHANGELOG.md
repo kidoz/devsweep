@@ -1,5 +1,10 @@
 # DevSweep changes
 
+## 0.4.0
+
+- Add opt-in Lua inventory detectors to the CLI and dashboard with --rules FILE. Custom findings are inspect-only.
+- Limit rule source size, memory and instructions. Build without scripting using -Dlua=disabled.
+
 ## 0.3.1
 
 - Keep pins and storage targets when upgrading settings. Configure sampling with --monitor-seconds. Reject invalid settings and conflicting edits.

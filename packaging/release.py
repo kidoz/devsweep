@@ -83,6 +83,12 @@ def check_mac(path, release):
                     raise ValueError(f"Expected arm64 binary in {entry}")
 
 
+def package_names(release):
+    mac = f"devsweep-{release}-macos-arm64.zip"
+    debs = {arch: f"devsweep_{release}_{arch}.deb" for arch in ("amd64", "arm64")}
+    return mac, debs
+
+
 def check(root, directory, assemble=False):
     release = version(root)
     history = (root / "CHANGELOG.md").read_text()
@@ -94,11 +100,9 @@ def check(root, directory, assemble=False):
         + history[len(prefix) :].split("\n## ", 1)[0].strip()
         + "\n"
     )
-    mac = directory / f"devsweep-{release}-macos-arm64.zip"
-    debs = {
-        arch: directory / f"devsweep_{release}_{arch}.deb"
-        for arch in ("amd64", "arm64")
-    }
+    mac_name, deb_names = package_names(release)
+    mac = directory / mac_name
+    debs = {arch: directory / name for arch, name in deb_names.items()}
     packages = [mac, *debs.values()]
     found = {p for p in directory.iterdir() if p.suffix in {".deb", ".zip"}}
     if found != set(packages) or any(

@@ -5,6 +5,7 @@ test('session', executable('session-test', 'session.cpp', dependencies : space_a
 python = import('python').find_installation(required : false)
 if python.found()
   test('release tooling', python, args : files('release.py'))
+  test('release preparation', python, args : files('preparation.py'))
   test('inventory', python, args : [files('inventory.py'), cli])
   rule_args = lua.found() ? [] : ['--disabled']
   test('inventory rules', python, args : [files('rules.py'), cli] + rule_args, timeout : 60)
