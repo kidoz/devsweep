@@ -6,6 +6,8 @@ core_dep = declare_dependency(
 
 providers = static_library('space_providers',
   'providers/actions.cpp',
+  'providers/filesystem.cpp',
+  'providers/registry.cpp',
   'providers/caches.cpp',
   'providers/cargo.cpp',
   'providers/docker.cpp',

@@ -2,7 +2,6 @@
 #include "tool_json.hpp"
 #include <algorithm>
 #include <cstdlib>
-#include <sys/stat.h>
 
 namespace devsweep {
 namespace {
@@ -31,9 +30,7 @@ void inspect_engine(Snapshot& snap, const Tools& tools, const std::string& host)
     auto id = value(info.get(), "ID");
     if (id.empty()) throw std::runtime_error("Missing engine identity");
     auto engine_id = host + " " + id;
-    struct stat socket{};
-    if (!stat(host.substr(7).c_str(), &socket))
-        engine_id += " " + std::to_string(socket.st_ino) + ":" + std::to_string(socket.st_ctime);
+    engine_id += tools.files.socket_identity(host.substr(7));
     auto usage = engine(tools, host, "system/df");
     // Include stopped containers explicitly even on engines with abbreviated df output.
     auto containers = engine(tools, host, "containers/json?all=1");

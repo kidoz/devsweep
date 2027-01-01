@@ -41,11 +41,8 @@ std::string Finding::status() const {
     return action && !unsafe ? "Review" : "Inspect";
 }
 bool within(const fs::path& path, const fs::path& root) {
-    auto it = path.begin();
-    for (const auto& part : root) {
-        if (it == path.end() || *it++ != part) return false;
-    }
-    return !root.empty();
+    return !root.empty() &&
+           std::mismatch(root.begin(), root.end(), path.begin(), path.end()).first == root.end();
 }
 bool eligible(const Finding& f, Policy policy) {
     return f.action && !f.pinned && !f.partial && !f.unsafe &&
@@ -81,7 +78,7 @@ void estimate(Plan& plan) {
 }
 bool Alerts::entered(const Volume& v, const MonitorOptions& opts) {
     if (!v.capacity) return false;
-    double ratio = double(v.available) / v.capacity;
+    double ratio = double(v.available) / double(v.capacity);
     if (v.available < opts.minimum || ratio < opts.fraction) return low.insert(v.id).second;
     if (v.available >= opts.minimum + opts.margin && ratio >= opts.fraction + opts.fraction_margin)
         low.erase(v.id);

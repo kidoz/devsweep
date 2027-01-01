@@ -2,11 +2,7 @@
 #include "providers.hpp"
 #include "tool_json.hpp"
 #include <algorithm>
-#include <fcntl.h>
 #include <sstream>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace devsweep {
 namespace {
@@ -17,7 +13,7 @@ struct Layout {
 };
 Layout layout(const fs::path& dir, const Tools& tools) {
     auto manifest = dir / "Cargo.toml";
-    if (fs::canonical(manifest) != manifest) throw std::runtime_error("Linked manifest");
+    if (tools.files.canonical(manifest) != manifest) throw std::runtime_error("Linked manifest");
     auto text = tools.run("cargo",
                           {"metadata", "--format-version", "1", "--no-deps", "--frozen",
                            "--manifest-path", manifest.string()},
@@ -42,22 +38,6 @@ Layout layout(const fs::path& dir, const Tools& tools) {
         }
     }
     return l;
-}
-void check_locks(const fs::path& dir) {
-    for (auto name : {".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"}) {
-        int fd = open((dir / name).c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-        if (fd < 0 && errno == ENOENT) continue;
-        if (fd < 0) throw std::runtime_error("Cannot inspect Cargo lock");
-        struct flock lock{};
-        lock.l_type = F_WRLCK;
-        lock.l_whence = SEEK_SET;
-        struct stat st{};
-        bool busy = fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != 0 ||
-                    fcntl(fd, F_GETLK, &lock) != 0 || lock.l_type != F_UNLCK ||
-                    flock(fd, LOCK_EX | LOCK_NB) != 0;
-        close(fd);
-        if (busy) throw std::runtime_error("Cargo build in progress");
-    }
 }
 Args command(const CargoProfileClean& op) {
     return {"clean",
@@ -130,8 +110,8 @@ void cargo_owners(Snapshot& snap, const Tools& tools) {
         try {
             auto l = layout(dir, tools);
             for (auto& target : {l.target, l.build}) {
-                if (!target.is_absolute() || !fs::is_directory(target) ||
-                    fs::canonical(target) != target)
+                if (!target.is_absolute() || !tools.files.directory(target) ||
+                    tools.files.canonical(target) != target)
                     continue;
                 owners[target].insert(l.workspace);
                 if (l.target != l.build) split.insert(target);
@@ -146,15 +126,17 @@ void cargo_owners(Snapshot& snap, const Tools& tools) {
     for (auto& [target, projects] : owners) {
         for (auto profile : {"debug", "release"}) {
             auto path = target / profile;
-            if (!fs::is_directory(path) || fs::canonical(path) != path) continue;
+            if (!tools.files.directory(path) || tools.files.canonical(path) != path) continue;
             auto it = std::find_if(snap.rows.begin(), snap.rows.end(),
                                    [&](auto& f) { return within(path, f.path); });
             if (it == snap.rows.end()) {
-                if (!(fs::is_directory(path / ".fingerprint") && fs::is_directory(path / "deps")) &&
-                    !(fs::is_regular_file(path / ".cargo-lock") && fs::is_directory(path / "build") &&
-                      fs::is_directory(path / "incremental")))
+                if (!(tools.files.directory(path / ".fingerprint") &&
+                      tools.files.directory(path / "deps")) &&
+                    !(fs::is_regular_file(tools.files.status(path / ".cargo-lock")) &&
+                      tools.files.directory(path / "build") &&
+                      tools.files.directory(path / "incremental")))
                     continue;
-                auto row = measure(path, tools.stop);
+                auto row = tools.files.measure(path, tools.stop);
                 row.kind = "Cargo";
                 row.evidence = "Configured Cargo directory and profile markers";
                 row.consequence = "Recompile workspace";
@@ -176,17 +158,18 @@ void cargo_owners(Snapshot& snap, const Tools& tools) {
 }
 
 PlanItem cargo_preview(const Finding& f, const Tools& tools) {
-    auto op = std::get<CargoProfileClean>(*f.action);
-    auto tool = executable("cargo");
+    if (!f.action) throw std::runtime_error("Missing Cargo operation");
+    const auto& op = std::get<CargoProfileClean>(*f.action);
+    auto tool = tools.runner.executable("cargo");
     auto l = layout(op.workspace, tools);
     if (l.target != op.target || l.build != l.target || l.workspace != op.workspace ||
-        f.path != l.target / "debug" || f.owners.size() != 1 || fs::canonical(f.path) != f.path)
+        f.path != l.target / "debug" || f.owners.size() != 1 || tools.files.canonical(f.path) != f.path)
         throw std::runtime_error("Ambiguous Cargo scope");
-    check_locks(f.path);
+    tools.files.check_cargo_locks(f.path);
     for (auto dir = op.target; dir != dir.root_path(); dir = dir.parent_path()) {
         for (auto vcs : {".hg", ".svn"})
-            if (fs::exists(dir / vcs)) throw std::runtime_error("Unsupported VCS");
-        if (fs::exists(dir / ".git")) {
+            if (tools.files.exists(dir / vcs)) throw std::runtime_error("Unsupported VCS");
+        if (tools.files.exists(dir / ".git")) {
             if (dir == op.target ||
                 !tools
                      .run("git", {"--no-optional-locks", "ls-files", "-z", "--", "target/debug"},
@@ -198,17 +181,17 @@ PlanItem cargo_preview(const Finding& f, const Tools& tools) {
     }
     std::set<fs::path> expected{f.path};
     size_t bytes = f.path.string().size() + 1;
-    for (auto& e : fs::recursive_directory_iterator(f.path)) {
+    tools.files.visit_tree(f.path, [&](const fs::path& p, fs::file_type type) {
         if (tools.stop.stop_requested()) throw Timeout("Cancelled");
-        auto p = e.path();
-        if (e.is_symlink() || (!e.is_directory() && !e.is_regular_file()) ||
+        const bool directory = type == fs::file_type::directory;
+        if ((!directory && type != fs::file_type::regular) ||
             p.string().find_first_of("\r\n") != std::string::npos ||
-            !recognized(p.lexically_relative(f.path), e.is_directory(), l))
+            !recognized(p.lexically_relative(f.path), directory, l))
             throw std::runtime_error("Unrecognized Cargo content: " + p.string());
         bytes += p.string().size() + 1;
-        if (bytes > 16 * 1024 * 1024) throw std::runtime_error("Cargo scope exceeds preview limit");
+        if (bytes > 16ULL * 1024 * 1024) throw std::runtime_error("Cargo scope exceeds preview limit");
         expected.insert(p);
-    }
+    });
     auto args = command(op);
     args.insert(args.begin() + 1, "--dry-run");
     std::istringstream lines(tools.run(tool, args, op.workspace, Diagnostics::CargoPreview));
@@ -218,14 +201,14 @@ PlanItem cargo_preview(const Finding& f, const Tools& tools) {
             throw std::runtime_error("Unexpected Cargo dry-run path");
     }
     if (proposed != expected) throw std::runtime_error("Incomplete Cargo dry run");
-    check_locks(f.path);
-    auto stamp = installation(tool) + tools.run(tool, {"--version"}, op.workspace) +
-                 installation(op.workspace / "Cargo.toml") + l.metadata;
+    tools.files.check_cargo_locks(f.path);
+    auto stamp = tools.files.installation(tool) + tools.run(tool, {"--version"}, op.workspace) +
+                 tools.files.installation(op.workspace / "Cargo.toml") + l.metadata;
     return {f, op, tool, std::move(stamp), {expected.begin(), expected.end()}, {}};
 }
 void cargo_execute(const PlanItem& item, const Tools& tools) {
-    auto op = std::get<CargoProfileClean>(item.operation);
-    check_locks(item.finding.path);
+    const auto& op = std::get<CargoProfileClean>(item.operation);
+    tools.files.check_cargo_locks(item.finding.path);
     tools.run(item.executable, command(op), op.workspace);
 }
 } // namespace devsweep

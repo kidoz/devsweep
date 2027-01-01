@@ -1,0 +1,140 @@
+#include "discovery.hpp"
+#include "registry.hpp"
+#include <iostream>
+#include <source_location>
+#include <stdexcept>
+
+namespace {
+using namespace devsweep;
+using namespace std::chrono_literals;
+
+void require(bool ok, std::source_location loc = std::source_location::current()) {
+    if (!ok) throw std::runtime_error("Provider check failed at line " + std::to_string(loc.line()));
+}
+template <class F> void reject(F attempt) {
+    try {
+        attempt();
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error("Expected provider rejection");
+}
+
+struct VirtualFiles final : Filesystem {
+    const fs::path cache = "/virtual/cache/go-build";
+    bool linked{}, changed{}, unavailable{};
+    fs::path home() const override { return "/virtual"; }
+    fs::path canonical(const fs::path& path) const override { return path; }
+    fs::file_status status(const fs::path& path, bool follow) const override {
+        if (path != cache) return fs::file_status(fs::file_type::not_found);
+        return fs::file_status(linked && !follow ? fs::file_type::symlink : fs::file_type::directory);
+    }
+    DirectoryId identify(const fs::path& root, const fs::path& path) const override {
+        return {root, path.lexically_relative(root), 7, 42, 42};
+    }
+    Bytes available(const fs::path&) const override { return GiB; }
+    Volume sample(const fs::path& path, const Settings&) const override {
+        return {7, path, GiB, 100 * GiB, 50 * GiB};
+    }
+    Inventory scan(const fs::path&, const std::stop_token&, const Progress&,
+                   const std::set<fs::path>& excluded) const override {
+        if (unavailable) throw std::runtime_error("No access");
+        Inventory result;
+        result.entries = excluded.contains(cache) ? 1 : 0;
+        return result;
+    }
+    Finding measure(const fs::path& path, const std::stop_token&, const Progress&,
+                    bool go) const override {
+        require(path == cache && go);
+        Finding f;
+        f.path = path;
+        f.allocated = f.recovery = changed ? 0 : 4096;
+        return f;
+    }
+    std::string installation(const fs::path&) const override { return "fixture"; }
+    std::string socket_identity(const fs::path&) const override {
+        throw std::logic_error("Unexpected Docker query");
+    }
+    void check_cargo_locks(const fs::path&) const override {
+        throw std::logic_error("Unexpected Cargo check");
+    }
+    void visit_tree(const fs::path&, const VisitEntry&) const override {
+        throw std::logic_error("Unexpected Cargo walk");
+    }
+    void temporary(Snapshot&, const std::stop_token&) const override {
+        throw std::logic_error("Unexpected temp query");
+    }
+};
+
+struct VirtualRunner final : ProcessRunner {
+    mutable int calls{}, actions{};
+    bool slow{};
+    fs::path executable(const std::string& name) const override {
+        if (name != "go") throw std::runtime_error("Unavailable");
+        return "/virtual/bin/go";
+    }
+    std::string run(Command cmd, const std::stop_token& stop,
+                    std::chrono::milliseconds timeout) const override {
+        ++calls;
+        require(!stop.stop_requested() && timeout == 250ms && cmd.tool == "/virtual/bin/go" &&
+                cmd.cwd == "/");
+        if (slow) throw Timeout("Go timed out");
+        if (cmd.args == Args{"env", "-json", "GOCACHE", "GOMODCACHE"})
+            return R"({"GOCACHE":"/virtual/cache/go-build","GOMODCACHE":"/virtual/empty"})";
+        if (cmd.args == Args{"version"}) return "go test";
+        if (cmd.args == Args{"clean", "-cache"}) {
+            ++actions;
+            return {};
+        }
+        throw std::logic_error("Unexpected invocation");
+    }
+};
+
+void exercise_providers() {
+    VirtualFiles files;
+    VirtualRunner runner;
+    ProviderRegistry registry(files, runner);
+    LocalInventory inventory(registry);
+    LocalCleanup cleanup(registry);
+    ScanRequest req;
+    req.roots = {"/virtual/project"};
+    req.timeout = 250ms;
+    auto scan = [&] { return inventory.discover(req, 1, {}, {}); };
+    require(scan().rows.empty() && runner.calls == 0);
+    req.caches = true;
+    auto snap = scan();
+    require(snap.entries == 1 && snap.rows.size() == 1 && snap.providers.at("Go") == "Available");
+    const auto& finding = snap.rows.front();
+    auto item = cleanup.prepare(finding, req, {}, {});
+    auto altered = item;
+    altered.operation = ClearGoModuleCache{};
+    reject([&] { cleanup.execute(altered, {}, req.timeout); });
+    auto protected_row = finding;
+    protected_row.action.reset();
+    reject([&] { cleanup.prepare(protected_row, req, {}, {}); });
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    reject([&] { cleanup.execute(item, cancelled.get_token(), req.timeout); });
+    require(runner.actions == 0);
+    cleanup.execute(item, {}, req.timeout);
+    require(runner.actions == 1 && !cleanup.verify(finding, req.timeout).complete);
+    files.changed = true;
+    require(cleanup.verify(finding, req.timeout).complete);
+    reject([&] { cleanup.prepare(finding, req, {}, {}); });
+    files.linked = true;
+    require(scan().rows.empty());
+    runner.slow = true;
+    require(scan().interrupted);
+    req.caches = false;
+    files.unavailable = true;
+    require(scan().errors == 1 && runner.actions == 1);
+}
+} // namespace
+int main() try {
+    exercise_providers();
+    std::cout << "In-memory registry, isolation, scope, cancellation and timeout checks passed\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

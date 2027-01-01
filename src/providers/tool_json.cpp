@@ -32,6 +32,7 @@ std::vector<json_object*> array(json_object* obj, const char* key) {
         return {};
     if (!json_object_is_type(a, json_type_array)) throw std::runtime_error("Invalid array");
     std::vector<json_object*> result;
+    result.reserve(json_object_array_length(a));
     for (size_t i = 0; i < json_object_array_length(a); ++i)
         result.push_back(json_object_array_get_idx(a, i));
     return result;

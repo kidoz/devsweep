@@ -11,7 +11,7 @@
 
 extern char** environ;
 namespace devsweep {
-fs::path executable(const std::string& name) {
+fs::path NativeProcessRunner::executable(const std::string& name) const {
     const char* path_env = getenv("PATH");
     std::istringstream paths(path_env ? path_env : "");
     for (std::string dir; std::getline(paths, dir, ':');) {
@@ -21,12 +21,6 @@ fs::path executable(const std::string& name) {
         if (fs::is_regular_file(path, ec)) return path; // Preserve rustup proxy argv[0].
     }
     throw std::runtime_error(name + " unavailable");
-}
-std::string installation(const fs::path& tool) {
-    struct stat s{};
-    if (stat(tool.c_str(), &s)) throw std::runtime_error("Tool unavailable");
-    return fs::canonical(tool).string() + ":" + std::to_string(s.st_dev) + ":" +
-           std::to_string(s.st_ino) + ":" + std::to_string(s.st_ctime) + ":" + std::to_string(s.st_size);
 }
 namespace {
 void check(int error) {
@@ -62,7 +56,9 @@ struct Launch {
     }
 };
 } // namespace
-std::string Tools::run(fs::path tool, Args args, fs::path cwd, Diagnostics diagnostics) const {
+std::string NativeProcessRunner::run(Command command, const std::stop_token& stop,
+                                     std::chrono::milliseconds timeout) const {
+    auto& [tool, args, cwd, diagnostics] = command;
     if (stop.stop_requested()) throw Timeout("Cancelled");
     if (!tool.is_absolute()) tool = executable(tool.string());
     std::vector<char*> argv{const_cast<char*>(tool.c_str())};
@@ -91,7 +87,7 @@ std::string Tools::run(fs::path tool, Args args, fs::path cwd, Diagnostics diagn
     int status = 0;
     for (;;) {
         bool expired = std::chrono::steady_clock::now() >= deadline;
-        bool overflow = data[0].size() > 16 * 1024 * 1024 || data[1].size() > 65536;
+        bool overflow = data[0].size() > 16ULL * 1024 * 1024 || data[1].size() > 65536;
         if (expired || overflow || stop.stop_requested()) {
             kill(-pid, SIGKILL);
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {

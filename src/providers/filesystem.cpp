@@ -1,0 +1,68 @@
+#include "filesystem.hpp"
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace devsweep {
+fs::path NativeFilesystem::home() const {
+    auto path = std::getenv("HOME");
+    if (!path || !fs::path(path).is_absolute()) throw std::runtime_error("Missing home directory");
+    return fs::canonical(path);
+}
+fs::path NativeFilesystem::canonical(const fs::path& path) const {
+    return fs::canonical(path);
+}
+fs::file_status NativeFilesystem::status(const fs::path& path, bool follow) const {
+    return follow ? fs::status(path) : fs::symlink_status(path);
+}
+DirectoryId NativeFilesystem::identify(const fs::path& root, const fs::path& path) const {
+    return devsweep::identify(root, path);
+}
+Bytes NativeFilesystem::available(const fs::path& path) const {
+    return fs::space(path).available;
+}
+Volume NativeFilesystem::sample(const fs::path& path, const Settings& settings) const {
+    return devsweep::sample(path, settings);
+}
+Inventory NativeFilesystem::scan(const fs::path& root, const std::stop_token& stop,
+                                 const Progress& progress, const std::set<fs::path>& excluded) const {
+    return devsweep::scan(root, stop, progress, excluded);
+}
+Finding NativeFilesystem::measure(const fs::path& path, const std::stop_token& stop,
+                                  const Progress& progress, bool go_build) const {
+    return devsweep::measure(path, stop, progress, go_build);
+}
+std::string NativeFilesystem::socket_identity(const fs::path& path) const {
+    struct stat socket{};
+    if (stat(path.c_str(), &socket)) return {};
+    return " " + std::to_string(socket.st_ino) + ":" + std::to_string(socket.st_ctime);
+}
+void NativeFilesystem::visit_tree(const fs::path& root, const VisitEntry& visit) const {
+    for (const auto& entry : fs::recursive_directory_iterator(root))
+        visit(entry.path(), entry.symlink_status().type());
+}
+std::string NativeFilesystem::installation(const fs::path& tool) const {
+    struct stat s{};
+    if (stat(tool.c_str(), &s)) throw std::runtime_error("Tool unavailable");
+    return fs::canonical(tool).string() + ":" + std::to_string(s.st_dev) + ":" +
+           std::to_string(s.st_ino) + ":" + std::to_string(s.st_ctime) + ":" + std::to_string(s.st_size);
+}
+void NativeFilesystem::check_cargo_locks(const fs::path& dir) const {
+    for (auto name : {".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"}) {
+        int fd = open((dir / name).c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0 && errno == ENOENT) continue;
+        if (fd < 0) throw std::runtime_error("Cannot inspect Cargo lock");
+        struct flock lock{};
+        lock.l_type = F_WRLCK;
+        lock.l_whence = SEEK_SET;
+        struct stat st{};
+        bool busy = fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != 0 ||
+                    fcntl(fd, F_GETLK, &lock) != 0 || lock.l_type != F_UNLCK ||
+                    flock(fd, LOCK_EX | LOCK_NB) != 0;
+        close(fd);
+        if (busy) throw std::runtime_error("Cargo build in progress");
+    }
+}
+} // namespace devsweep

@@ -92,7 +92,7 @@ std::string prefix(const fs::path& file) {
     data.resize(n > 0 ? n : 0);
     return data;
 }
-void describe(Finding& row, const Markers& self, const Markers& parent, fs::path cargo) {
+void describe(Finding& row, const Markers& self, const Markers& parent, const fs::path& cargo) {
     auto owner = row.path.parent_path();
     row.consequence = "Inspect mixed content. Native clean may run project code.";
     if (row.kind == "Cargo") {
@@ -150,7 +150,7 @@ void record(Finding& row, const struct stat& st, std::string_view name, bool in_
     auto h = std::hash<std::string_view>{}(name);
     for (auto x : {Bytes(st.st_ino), Bytes(st.st_size), Bytes(st.st_nlink), Bytes(st.st_mode),
                    Bytes(time.tv_sec), Bytes(time.tv_nsec), Bytes(change.tv_sec), Bytes(change.tv_nsec)})
-        h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
     row.fingerprint += h;
     ++row.entries;
     if (st.st_uid != geteuid()) row.unsafe = true;
@@ -168,10 +168,10 @@ void record(Finding& row, const struct stat& st, std::string_view name, bool in_
     row.allocated += blocks;
     row.logical += st.st_size;
 }
-bool different_mount(int parent, int child) {
+bool different_mount(DIR* parent, int child) {
 #if defined(__linux__) && defined(STATX_MNT_ID)
     struct statx a{}, b{};
-    if (statx(parent, "", AT_EMPTY_PATH, STATX_MNT_ID, &a) == 0 &&
+    if (statx(dirfd(parent), "", AT_EMPTY_PATH, STATX_MNT_ID, &a) == 0 &&
         statx(child, "", AT_EMPTY_PATH, STATX_MNT_ID, &b) == 0)
         return a.stx_mnt_id != b.stx_mnt_id;
 #else
@@ -184,7 +184,7 @@ struct Walker {
     Inventory result;
     DirectoryId root;
     std::set<ino_t> ancestors;
-    std::stop_token stop;
+    const std::stop_token& stop;
     Progress progress;
     const std::set<fs::path>& excluded;
     bool force, go_build;
@@ -201,8 +201,8 @@ struct Walker {
         if (result.issues.size() < 32)
             result.issues.push_back("Cannot fully inspect " + display(path.string()));
     }
-    void walk(DIR* dir, const fs::path& path, const Markers& parent, fs::path cargo, Finding* active,
-              bool included = true) {
+    void walk(DIR* dir, const fs::path& path, const Markers& parent, const fs::path& cargo,
+              Finding* active, bool included = true) {
         auto before = result.errors, skipped = result.links_skipped;
         int fd = dirfd(dir);
         struct stat here{};
@@ -280,9 +280,11 @@ struct Walker {
                 auto sub = open_directory(fd, child.c_str());
                 struct stat st{};
                 auto child_fd = dirfd(sub.get());
-                if (child_fd < 0 || fstat(child_fd, &st) != 0)
+                if (child_fd < 0 || fstat(child_fd, &st) != 0) {
                     error(path / child);
-                else if (VolumeId(st.st_dev) != root.volume || different_mount(fd, child_fd)) {
+                    continue;
+                }
+                if (VolumeId(st.st_dev) != root.volume || different_mount(dir, child_fd)) {
                     ++result.mounts_skipped;
                     row.unsafe = true;
                 } else if (ancestors.size() >= 256 || !ancestors.insert(st.st_ino).second)
@@ -305,7 +307,7 @@ struct Walker {
         }
     }
 };
-Inventory collect(const fs::path& root, std::stop_token stop, Progress progress,
+Inventory collect(const fs::path& root, const std::stop_token& stop, Progress progress,
                   const std::set<fs::path>& excluded, bool force, bool go_build = false) {
     auto resolved = fs::canonical(root);
     auto dir = open_directory(AT_FDCWD, resolved.c_str());
@@ -334,11 +336,11 @@ Volume sample(const fs::path& path, const Settings& settings) {
     return {id, path, space.available, space.capacity,
             settings.targets.contains(id) ? settings.targets.at(id) : 50 * GiB};
 }
-Inventory scan(const fs::path& root, std::stop_token stop, Progress progress,
+Inventory scan(const fs::path& root, const std::stop_token& stop, Progress progress,
                const std::set<fs::path>& excluded) {
     return collect(root, stop, std::move(progress), excluded, false);
 }
-Finding measure(const fs::path& path, std::stop_token stop, Progress progress, bool go_build) {
+Finding measure(const fs::path& path, const std::stop_token& stop, Progress progress, bool go_build) {
     auto result = collect(path, stop, std::move(progress), {}, true, go_build);
     if (stop.stop_requested() || result.rows.empty())
         throw std::runtime_error("Measurement interrupted");

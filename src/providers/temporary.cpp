@@ -1,10 +1,10 @@
-#include "inventory.hpp"
-#include "providers.hpp"
+#include "filesystem.hpp"
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace devsweep {
-void temporary(Snapshot& snap, const fs::path& dir, std::stop_token stop) {
+void NativeFilesystem::temporary(Snapshot& snap, const std::stop_token& stop) const {
+    const auto dir = home() / ".devsweep/tmp";
     if (!fs::is_directory(dir) || fs::canonical(dir) != dir) return;
     for (auto& e : fs::directory_iterator(dir)) {
         if (stop.stop_requested()) return;
@@ -12,7 +12,7 @@ void temporary(Snapshot& snap, const fs::path& dir, std::stop_token stop) {
         if (!name.starts_with("devsweep-") || !name.ends_with(".tmp")) continue;
         struct stat st{};
         if (lstat(e.path().c_str(), &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-            st.st_nlink != 1 || st.st_mtime > std::time(nullptr) - 7 * 86400)
+            st.st_nlink != 1 || st.st_mtime > std::time(nullptr) - 7LL * 86400)
             continue;
         auto id = identify(dir, dir);
         id.inode = st.st_ino;

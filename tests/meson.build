@@ -1,3 +1,4 @@
+test('providers', executable('providers-test', 'providers.cpp', dependencies : [space_app_dep, providers_dep]))
 test('core', executable('core-test', 'core.cpp', dependencies : core_dep))
 test('session', executable('session-test', 'session.cpp', dependencies : space_app_dep))
 

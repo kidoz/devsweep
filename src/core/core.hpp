@@ -20,7 +20,7 @@ using Bytes = std::uint64_t;
 using VolumeId = std::uint64_t;
 using SnapshotId = std::uint64_t;
 using PlanId = std::uint64_t;
-constexpr Bytes GiB = 1ULL << 30;
+constexpr Bytes GiB = 1ULL << 30U;
 
 struct DirectoryId {
     fs::path root, relative;
@@ -43,19 +43,28 @@ using ResourceId = std::variant<DirectoryId, ToolCache, DockerObject>;
 struct CargoProfileClean {
     fs::path workspace, target;
     std::string profile;
+    bool operator==(const CargoProfileClean&) const = default;
 };
 struct ClearNuGetCache {
     std::string kind;
+    bool operator==(const ClearNuGetCache&) const = default;
 };
-struct ClearNpmCache {};
-struct ClearGoBuildCache {};
-struct ClearGoModuleCache {};
+struct ClearNpmCache {
+    bool operator==(const ClearNpmCache&) const = default;
+};
+struct ClearGoBuildCache {
+    bool operator==(const ClearGoBuildCache&) const = default;
+};
+struct ClearGoModuleCache {
+    bool operator==(const ClearGoModuleCache&) const = default;
+};
 struct RemoveImage {
     std::string id;
+    bool operator==(const RemoveImage&) const = default;
 };
 using Operation = std::variant<CargoProfileClean, ClearNuGetCache, ClearNpmCache, ClearGoBuildCache,
                                ClearGoModuleCache, RemoveImage>;
-enum class Category { Projects, Caches, Docker, Temporary };
+enum class Category : std::uint8_t { Projects, Caches, Docker, Temporary };
 struct Link {
     Bytes blocks{}, count{}, total{};
 };
