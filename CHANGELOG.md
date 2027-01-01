@@ -1,5 +1,11 @@
 # DevSweep changes
 
+## 0.5.0
+
+- Add Lua API v2 for named, versioned inventory plugins with typed parameters, classification and scores. Keep API v1 rules compatible.
+- Manage the user collection with devsweep plugins list, enable and disable. Configure and validate plugins in the desktop or CLI.
+- Include a tested plugin example and API reference. Plugin findings remain inspect-only.
+
 ## 0.4.1
 
 - Run independent Lua detectors with repeated --rules FILE or opt in to ~/.devsweep/rules with --user-rules.
