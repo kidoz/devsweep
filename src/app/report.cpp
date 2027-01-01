@@ -222,6 +222,8 @@ std::string report(const PackageResult& result) {
         auto row = item(entries);
         put(row, "path", entry.file.string());
         flag(row, "installed", entry.installed);
+        if (!entry.installed_version.empty()) put(row, "installed_version", entry.installed_version);
+        if (!entry.rollback_version.empty()) put(row, "rollback_version", entry.rollback_version);
         flag(row, "compatible", entry.error.empty());
         if (!entry.error.empty()) put(row, "error", entry.error);
         if (entry.manifest) {

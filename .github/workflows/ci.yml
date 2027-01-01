@@ -19,6 +19,7 @@ jobs:
           meson setup out --wrap-mode=nodownload -Dwerror=true -Ddesktop=disabled -Dhistory=enabled
           meson compile -C out
           meson test -C out --print-errorlogs
+          meson test -C out --benchmark --verbose
           meson setup minimal --wrap-mode=nodownload -Dwerror=true -Ddesktop=disabled -Dhistory=disabled -Dlua=disabled
           meson test -C minimal --print-errorlogs
 
@@ -54,6 +55,7 @@ jobs:
       - run: |
           meson compile -C out
           meson test -C out --print-errorlogs
+          meson test -C out --benchmark --verbose
           meson test -C out dashboard session dependencies 'native changes' --repeat 5 --print-errorlogs
           python3 packaging/package.py out out/release
           ditto -x -k out/release/*.zip "$RUNNER_TEMP/extracted"

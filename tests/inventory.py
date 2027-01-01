@@ -34,7 +34,7 @@ class Inventory(unittest.TestCase):
         normal = json.loads(subprocess.check_output(command))
         start = time.monotonic()
         paced = subprocess.run(
-            [*command, "--scan-workers", "1", "--scan-rate", "100", "--progress"],
+            [*command, "--scan-workers", "1", "--scan-rate", "100", "--scan-adaptive", "--progress"],
             check=True, capture_output=True, text=True, timeout=8,
         )
         limited = json.loads(paced.stdout)
@@ -46,10 +46,12 @@ class Inventory(unittest.TestCase):
         for flag, value in (("--scan-workers", "0"), ("--scan-workers", "3"),
                             ("--scan-rate", "1000001"), ("--scan-rate", "-1"),
                             ("--lua-memory-kib", "63"), ("--lua-memory-kib", "1025")):
-            result = subprocess.run([*command, flag, value], capture_output=True)
+            result = subprocess.run([*command, flag, value], check=False, capture_output=True)
             self.assertEqual(result.returncode, 2)
 
     def test_batched_metadata_and_streamed_descent(self):
+        # Keep caches created by the runtime in HOME out of the exact count.
+        self.root = self.root / "workspace"
         self.file("package.json")
         # Short directory records, multiple batches, and a nested batch that
         # reuses the same buffer before the parent enumeration resumes.

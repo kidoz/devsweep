@@ -16,7 +16,8 @@ class LocalInventory final : public InventoryService, public VolumeSampler, publ
     bool rules_enabled() const override { return bool(create_rules); }
     std::vector<fs::path> user_rules() const override;
     RuleReport validate_rules(std::span<const fs::path>, const std::stop_token&,
-                              const PluginOptions& = {}) const override;
+                              const PluginOptions& = {}, const SavedPlugins& = {},
+                              unsigned kib = 1024) const override;
     Volume volume(const fs::path&) override;
     Snapshot discover(ScanRequest&, SnapshotId, const std::stop_token&, const EventSink&,
                       RefreshHint = {}) override;

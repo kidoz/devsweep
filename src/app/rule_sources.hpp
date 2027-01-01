@@ -3,6 +3,7 @@
 #include "rules.hpp"
 namespace devsweep {
 class Filesystem;
+class SettingsStore;
 struct RuleSource {
     fs::path file;
     std::string code;
@@ -20,10 +21,11 @@ void probe_rule(InventoryRules&);
 class LocalPackages final : public PackageService {
     const Filesystem& files;
     RuleFactory factory;
+    SettingsStore& settings;
 
   public:
-    LocalPackages(const Filesystem& files, RuleFactory factory)
-        : files(files), factory(std::move(factory)) {}
+    LocalPackages(const Filesystem& files, RuleFactory factory, SettingsStore& store)
+        : files(files), factory(std::move(factory)), settings(store) {}
     PackageResult execute(const PackageCommand&) const override;
 };
 } // namespace devsweep

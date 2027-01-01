@@ -38,6 +38,39 @@ bool valid_plugin_text(std::string_view text) {
            std::all_of(text.begin(), text.end(), [](unsigned char c) { return c >= 32 && c <= 126; });
 }
 
+std::string parameter_type(const Parameter& value) {
+    return std::holds_alternative<bool>(value)  ? "boolean"
+           : std::holds_alternative<int>(value) ? "integer"
+                                                : "string";
+}
+std::string parameter_text(const Parameter& value) {
+    if (auto flag = std::get_if<bool>(&value)) return *flag ? "true" : "false";
+    if (auto number = std::get_if<int>(&value)) return std::to_string(*number);
+    return std::get<std::string>(value);
+}
+Parameter parse_parameter(std::string_view type, std::string_view text) {
+    if (type == "boolean" && (text == "true" || text == "false")) return text == "true";
+    if (type == "integer") {
+        int n{};
+        auto [p, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+        if (ec == std::errc{} && p == text.data() + text.size()) return n;
+    }
+    if (type == "string" && valid_plugin_text(text)) return std::string(text);
+    throw std::runtime_error("Invalid plugin parameter");
+}
+void apply_saved(InventoryRules& runtime, const fs::path& file, const SavedPlugins& settings) {
+    if (!runtime.plugin) return;
+    auto saved = settings.find(runtime.plugin->id);
+    if (saved == settings.end() || saved->second.file != file) return;
+    for (const auto& [key, value] : saved->second.values) {
+        auto slot = runtime.parameters.find(key);
+        if (slot == runtime.parameters.end() || slot->second.index() != value.index())
+            throw std::runtime_error("Saved settings incompatible. Run plugins reset " +
+                                     runtime.plugin->id);
+        slot->second = value;
+    }
+}
+
 void PluginBindings::bind(InventoryRules& runtime) {
     if (!runtime.plugin) return;
     const auto& id = runtime.plugin->id;
@@ -56,23 +89,12 @@ void PluginBindings::bind(InventoryRules& runtime) {
         if (slot == runtime.parameters.end())
             throw std::runtime_error("Unknown plugin parameter for " + id);
         auto& value = slot->second;
-        if (std::holds_alternative<bool>(value)) {
-            if (text == "true" || text == "false") {
-                value = text == "true";
-                continue;
-            }
-        } else if (std::holds_alternative<int>(value)) {
-            int number{};
-            auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), number);
-            if (ec == std::errc{} && end == text.data() + text.size()) {
-                value = number;
-                continue;
-            }
-        } else if (valid_plugin_text(text)) {
-            value = text;
-            continue;
+        try {
+            value = parse_parameter(parameter_type(value), text);
+        } catch (const std::runtime_error&) {
+            throw std::runtime_error(
+                std::string("Invalid value for ").append(id).append(".").append(key));
         }
-        throw std::runtime_error(std::string("Invalid value for ").append(id).append(".").append(key));
     }
     slot_status->second = true;
 }
@@ -239,7 +261,7 @@ void read_plugin(lua_State* l, InventoryRules& rules) {
                 lua_pop(l, 1);
             }
         } else if (field != "api_version" && field != "markers" && field != "detect" &&
-                   field != "test" && field != "report")
+                   field != "test" && field != "report" && field != "incremental")
             throw std::runtime_error("Unknown plugin field");
         lua_pop(l, 1);
     }
@@ -310,11 +332,17 @@ class LuaRules final : public InventoryRules {
             if (lua_rawgeti(l, 3, i) != LUA_TSTRING) return 0;
             lua_pop(l, 1);
         }
-        if (!plugin) return 2;
-        lua_pushvalue(l, 1);
-        lua_getfield(l, 1, "test");
-        lua_getfield(l, 1, "report");
-        return 5;
+        if (plugin) {
+            lua_pushvalue(l, 1);
+            lua_getfield(l, 1, "test");
+            lua_getfield(l, 1, "report");
+        } else {
+            lua_pushnil(l);
+            lua_pushnil(l);
+            lua_pushnil(l);
+        }
+        lua_getfield(l, 1, "incremental");
+        return 6;
     }
 
     void push_parameters(lua_State* l) const {
@@ -417,7 +445,7 @@ class LuaRules final : public InventoryRules {
             }
             throw std::runtime_error(message);
         }
-        call(1, 5);
+        call(1, 6);
         if (lua_isboolean(l, 1))
             throw std::runtime_error("Unsupported Lua api_version (expected integer 1 or 2)");
         if (!lua_isfunction(l, 1))
@@ -434,6 +462,11 @@ class LuaRules final : public InventoryRules {
             lua_pop(l, 1);
         }
         if (lua_istable(l, 3)) read_plugin(l, *this);
+        if (!lua_isnil(l, 6)) {
+            if (!lua_isboolean(l, 6)) throw std::runtime_error("Expected boolean incremental");
+            incremental = lua_toboolean(l, 6) != 0;
+        }
+        lua_pop(l, 1);
         // Root detect, test and report at slots 1, 2 and 3.
         lua_remove(l, 3);
         lua_remove(l, 2);

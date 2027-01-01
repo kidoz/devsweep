@@ -45,6 +45,7 @@ int main() try {
     if (!schedule.dirty(now + 1min, true, request).empty()) return 1;
     request.roots = {"/a"};
     request.limits.cache_dirs = 16;
+    request.rules = {"/rules/site.lua"};
     schedule.scanned(now);
     schedule.changed(now + 3s, {false, {"/a/src/f"}});
     if (schedule.dirty(now + 30s, true, request) != std::set<fs::path>{"/a/src/f"}) return 1;
@@ -65,14 +66,18 @@ int main() try {
     {
         ChangeFeed feed({root});
         wait_for([&] { return feed.active(); });
+        auto observed = [&](const fs::path& path) {
+            auto delta = feed.take();
+            return delta.all || delta.paths.contains(path);
+        };
         std::ofstream(root / "nested/file") << "one";
-        wait_for([&] { return feed.changed(); });
+        wait_for([&] { return observed(root / "nested/file"); });
         fs::create_directory(root / "new");
-        wait_for([&] { return feed.changed(); });
+        wait_for([&] { return observed(root / "new"); });
         wait_for([&] { return feed.active(); });
         feed.changed();
         std::ofstream(root / "new/file") << "two";
-        wait_for([&] { return feed.changed(); });
+        wait_for([&] { return observed(root / "new/file"); });
         fs::rename(root / "new/file", root / "new/moved");
         wait_for([&] { return feed.changed(); });
         fs::remove(root / "new/moved");

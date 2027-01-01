@@ -19,6 +19,7 @@ struct DashboardServices {
     HistoryStore& history;
     Diagnostics& diagnostics;
     RuleService& rules;
+    PackageService& packages;
     ChangeFactory watch = native_changes;
     ChangeFactory watch_rules = rule_changes;
     std::function<std::chrono::steady_clock::time_point()> now = std::chrono::steady_clock::now;

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <iterator>
 #include <mutex>
 #include <thread>
@@ -15,14 +16,28 @@ namespace {
 class ScanPacer {
     using Clock = std::chrono::steady_clock;
     Clock::time_point next{};
+    Clock::time_point sample_at{};
+    unsigned adaptive_rate{};
     std::mutex guard;
     std::condition_variable_any timer;
 
   public:
-    void acquire(unsigned rate, const std::stop_token& stop) {
+    void acquire(const ScanLimits& limits, const std::stop_token& stop) {
         using namespace std::chrono_literals;
         std::unique_lock lock(guard);
         auto now = Clock::now();
+        unsigned rate = limits.entries_per_second;
+        if (limits.adaptive) {
+            if (now >= sample_at) {
+                double load{};
+                if (getloadavg(&load, 1) != 1) load = 0;
+                adaptive_rate =
+                    limits.rate_for(load / std::max(1U, std::thread::hardware_concurrency()));
+                sample_at = now + 1s;
+            }
+            rate = adaptive_rate;
+            if (!rate) return;
+        }
         auto due = std::max(next, now);
         next = due + std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(1.0 / rate));
         if (due > now + 10ms) timer.wait_until(lock, stop, due, [] { return false; });
@@ -75,7 +90,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
         std::vector<Finding> caches;
     };
     std::map<VolumeId, Group> groups;
-    const bool reusable = (paths.size() > 1 || req.limits.cache_dirs) && req.rules.empty() &&
+    const bool reusable = ((paths.size() > 1 && req.rules.empty()) || req.limits.cache_dirs) &&
                           !req.caches && !req.docker && !req.temporary && !req.trust_cargo;
     for (auto& path : paths) {
         if (stop.stop_requested()) break;
@@ -99,6 +114,9 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
     const bool incremental =
         reusable && prior && !stop.stop_requested() && !prior->errors && !prior->interrupted &&
         prior->roots == s.roots && !hint.dirty.empty() &&
+        std::equal(sources.begin(), sources.end(), prior->indexed_rules.begin(),
+                   prior->indexed_rules.end(),
+                   [](const auto& source, const auto& code) { return source.code == code; }) &&
         std::all_of(hint.dirty.begin(), hint.dirty.end(),
                     [&](const auto& path) {
                         return path == path.lexically_normal() &&
@@ -109,7 +127,8 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
             auto old = prior->summaries.find(item.first);
             return old != prior->summaries.end() && old->second.identity == item.second.identity;
         });
-    if (incremental) {
+    // Lua roots still initialize their runtimes to recompute reports and provider status.
+    if (incremental && sources.empty()) {
         for (auto& [root, summary] : s.summaries) {
             if (std::any_of(hint.dirty.begin(), hint.dirty.end(),
                             [&](const auto& change) { return within(change, root); }))
@@ -158,22 +177,24 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                 }
             };
             WalkControl control{progress, {}, nullptr};
-            if (auto rate = req.limits.entries_per_second) {
-                control.pace = [&, rate] { pacer.acquire(rate, stop); };
-                // Let the time-based progress gate run even on a slow walk.
+            if (req.limits.entries_per_second || req.limits.adaptive)
+                control.pace = [&] { pacer.acquire(req.limits, stop); };
+            if (auto rate = req.limits.rate_for(1.0))
                 control.report_batch = std::clamp(rate / 40, 1U, 256U);
-            }
             for (auto& root : work[i]->roots) {
                 if (reused.contains(root)) continue;
                 if (stop.stop_requested()) return;
                 try {
                     previous = 0;
                     RuleSet rules(req.plugin_options, req.profile_plugins);
+                    bool independent = true;
                     for (const auto& source : sources) {
                         if (stop.stop_requested()) return;
                         try {
-                            rules.add(source.file,
-                                      source.create(create_rules, stop, req.limits.lua_kib));
+                            auto detector = source.create(create_rules, stop, req.limits.lua_kib);
+                            apply_saved(*detector, source.file, req.settings.saved_plugins);
+                            independent &= detector->incremental;
+                            rules.add(source.file, std::move(detector));
                         } catch (const std::runtime_error& e) {
                             rules.issues.push_back(display(source.file.string()) + " • " + e.what());
                         }
@@ -182,7 +203,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                         rules.issues.push_back(error);
                     BranchRefresh branches;
                     auto project = control;
-                    if (reusable && cache_limit) {
+                    if (reusable && cache_limit && independent && rules.issues.empty()) {
                         branches.limit = cache_limit;
                         project.branches = &branches;
                         if (incremental) {
@@ -217,6 +238,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                     }
                     rules_failed |= !rules.issues.empty();
                     s.errors += rules.issues.size();
+                    s.plugin_issues.insert(rules.issues.begin(), rules.issues.end());
                     s.issues.insert(s.issues.end(), rules.issues.begin(), rules.issues.end());
                     // A hard-link retry may see fewer entries than the first pass.
                     if (part.entries > previous) visited += part.entries - previous;
@@ -273,12 +295,6 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
     providers.enrich(s, req, stop);
     for (auto& f : s.rows) {
         if (stop.stop_requested()) break;
-        if (f.plugin) {
-            auto& totals = s.plugins.at(f.plugin->provider.id).totals;
-            ++totals.matches;
-            totals.allocated += f.allocated;
-            totals.logical += f.logical;
-        }
         if (!f.action) f.links.clear();
         if (f.category == Category::Docker) continue;
         if (f.unsafe) f.evidence += " • excluded content or ownership mismatch";
@@ -292,6 +308,25 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                 if (within(owner, pin)) f.pinned = true;
         }
     }
+    // Previous rows already include pin state and provider annotations.
+    if (!reused.empty() || !reused_branches.empty()) {
+        for (const auto& row : prior->rows) {
+            if (stop.stop_requested()) break;
+            auto dir = std::get_if<DirectoryId>(&row.id);
+            if (dir && (reused.contains(dir->root) || covered(reused_branches, row.path)))
+                s.rows.push_back(row);
+        }
+    }
+    if (!s.plugins.empty())
+        for (const auto& f : s.rows) {
+            if (stop.stop_requested()) break;
+            if (f.plugin) {
+                auto& totals = s.plugins.at(f.plugin->provider.id).totals;
+                ++totals.matches;
+                totals.allocated += f.allocated;
+                totals.logical += f.logical;
+            }
+        }
     // Aggregate after native precedence is resolved. No root's Lua state is reused.
     for (auto& [key, run] : s.plugins) {
         if (stop.stop_requested()) break;
@@ -302,6 +337,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                                        [&](const auto& file) { return file.file == run.source; });
             if (source == sources.end()) throw std::runtime_error("Missing report source");
             auto runtime = source->create(create_rules, stop, req.limits.lua_kib);
+            apply_saved(*runtime, source->file, req.settings.saved_plugins);
             PluginBindings bindings(req.plugin_options);
             bindings.bind(*runtime);
             run.advice = runtime->report(run.totals);
@@ -309,19 +345,22 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
         } catch (const std::runtime_error& e) {
             ++s.errors;
             s.issues.push_back(display(run.source.string()) + " • " + e.what());
+            s.plugin_issues.insert(s.issues.back());
             status = s.providers["Lua"] = "Incomplete inventory";
         }
     }
-    // Previous rows already include pin state and provider annotations.
-    if (!reused.empty() || !reused_branches.empty()) {
-        for (const auto& row : prior->rows) {
-            if (stop.stop_requested()) break;
-            auto dir = std::get_if<DirectoryId>(&row.id);
-            if (dir && (reused.contains(dir->root) || covered(reused_branches, row.path)))
-                s.rows.push_back(row);
+    s.interrupted |= stop.stop_requested();
+    if (!sources.empty()) {
+        // Keep exact source bytes only when a later refresh can use this index.
+        if (s.interrupted || s.errors ||
+            std::none_of(s.summaries.begin(), s.summaries.end(),
+                         [](const auto& root) { return bool(root.second.index); })) {
+            s.summaries.clear();
+        } else {
+            for (auto& source : sources)
+                s.indexed_rules.push_back(std::move(source.code));
         }
     }
-    s.interrupted |= stop.stop_requested();
     s.finished = std::time(nullptr);
     if (!s.interrupted) rank(s);
     return s;

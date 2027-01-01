@@ -1,4 +1,6 @@
 #include "store.hpp"
+#include "rules.hpp"
+#include <algorithm>
 #include <charconv>
 #include <fcntl.h>
 #include <fstream>
@@ -51,6 +53,17 @@ void validate(const Settings& settings) {
         if (name != name.filename() || name.extension() != ".lua" || name.native().starts_with('.') ||
             name.native().find('\0') != std::string::npos)
             throw std::runtime_error("Invalid disabled plugin filename");
+    if (settings.saved_plugins.size() > max_rule_files)
+        throw std::runtime_error("Too many saved plugins");
+    for (const auto& [id, saved] : settings.saved_plugins) {
+        if (!valid_plugin_key(id) || !saved.file.is_absolute() ||
+            saved.file.native().find('\0') != std::string::npos || saved.values.empty() ||
+            saved.values.size() > max_plugin_parameters)
+            throw std::runtime_error("Invalid plugin settings");
+        for (const auto& [key, value] : saved.values)
+            if (!valid_plugin_key(key) || !valid_plugin_text(parameter_text(value)))
+                throw std::runtime_error("Invalid plugin setting");
+    }
     for (const auto& pin : settings.pins)
         if (!pin.is_absolute() || pin.native().find('\0') != std::string::npos)
             throw std::runtime_error("Invalid pin");
@@ -77,7 +90,8 @@ Settings LocalStore::load_settings() {
     std::istringstream in(std::move(data));
     std::string key;
     if (!(in >> key)) throw std::runtime_error("Missing settings version");
-    bool plugins = key == "devsweep-3";
+    bool configured = key == "devsweep-4";
+    bool plugins = configured || key == "devsweep-3";
     if (plugins || key == "devsweep-2") {
         if (!(in >> key) || key != "monitor-seconds")
             throw std::runtime_error("Missing monitor interval");
@@ -87,7 +101,16 @@ Settings LocalStore::load_settings() {
     } else if (key != "devsweep-1")
         throw std::runtime_error("Unsupported settings version");
     while (in >> key) {
-        if (plugins && key == "disabled-rule") {
+        if (configured && key == "plugin-option") {
+            std::string id, file, name, type, text;
+            if (!(in >> id >> std::quoted(file) >> name >> type >> std::quoted(text)))
+                throw std::runtime_error("Invalid saved plugin option");
+            auto& saved = settings.saved_plugins[id];
+            if ((!saved.values.empty() && saved.file != file) ||
+                !saved.values.emplace(name, parse_parameter(type, text)).second)
+                throw std::runtime_error("Duplicate or conflicting plugin setting");
+            saved.file = file;
+        } else if (plugins && key == "disabled-rule") {
             std::string name;
             if (!(in >> std::quoted(name)) || !settings.disabled_rules.insert(name).second)
                 throw std::runtime_error("Invalid disabled plugin");
@@ -116,8 +139,14 @@ void LocalStore::save_settings(SettingsChange change) {
         throw std::runtime_error("Settings changed. Reopen before editing.");
     std::ostringstream out;
     out.exceptions(std::ios::badbit | std::ios::failbit);
-    out << (settings.disabled_rules.empty() ? "devsweep-2" : "devsweep-3") << "\nmonitor-seconds "
-        << settings.monitor_interval.count() << '\n';
+    out << (!settings.saved_plugins.empty()   ? "devsweep-4"
+            : settings.disabled_rules.empty() ? "devsweep-2"
+                                              : "devsweep-3")
+        << "\nmonitor-seconds " << settings.monitor_interval.count() << '\n';
+    for (const auto& [id, saved] : settings.saved_plugins)
+        for (const auto& [key, value] : saved.values)
+            out << "plugin-option " << id << " " << std::quoted(saved.file.string()) << " " << key << " "
+                << parameter_type(value) << " " << std::quoted(parameter_text(value)) << "\n";
     for (const auto& file : settings.disabled_rules)
         out << "disabled-rule " << std::quoted(file.string()) << "\n";
     for (auto& path : settings.pins)
@@ -208,7 +237,11 @@ struct Database {
             run("CREATE TABLE IF NOT EXISTS samples(ts INTEGER,volume TEXT,available INTEGER)");
             run("CREATE TABLE IF NOT EXISTS receipts(ts INTEGER,path TEXT,kind TEXT,state TEXT,reason "
                 "TEXT,before INTEGER,after INTEGER)");
+            run("CREATE TABLE IF NOT EXISTS inventory_cache(root TEXT PRIMARY KEY, device TEXT, "
+                "inode TEXT, scan INTEGER)");
             run("BEGIN IMMEDIATE");
+            run("DELETE FROM inventory_cache WHERE scan IN (SELECT id FROM scans WHERE "
+                "ts<strftime('%s','now','-30 days'))");
             run("DELETE FROM findings WHERE scan IN (SELECT id FROM scans WHERE "
                 "ts<strftime('%s','now','-30 days'))");
             run("DELETE FROM roots WHERE scan IN (SELECT id FROM scans WHERE "
@@ -241,6 +274,12 @@ void LocalStore::record_snapshot(const Snapshot& s) {
     Statement insert(db.db, "INSERT INTO findings VALUES(?,?,?,?)");
     for (const auto& f : s.rows)
         insert.run({id, f.path.string(), f.kind, std::to_string(f.allocated)});
+    if (s.summaries.size() == 1 && s.indexed_rules.empty() && !s.errors && !s.interrupted) {
+        // Keep only a pointer into existing history, never a second copy of the tree.
+        const auto& root = s.summaries.begin()->second.identity;
+        db.run("INSERT OR REPLACE INTO inventory_cache VALUES(?,?,?,?)",
+               {root.root.string(), std::to_string(root.volume), std::to_string(root.inode), id});
+    }
     db.run("COMMIT");
 }
 void LocalStore::record_volume(const Volume& v) {
@@ -304,6 +343,77 @@ History LocalStore::read_history() {
     return {{}, {}, "SQLite history disabled"};
 }
 #endif
+std::shared_ptr<const Snapshot> LocalStore::cached_inventory(const ScanRequest& req,
+                                                             const std::stop_token& stop) {
+#ifdef HAVE_SQLITE
+    if (!req.limits.cache_dirs || req.roots.size() != 1 || !req.rules.empty() || req.caches ||
+        req.docker || req.temporary || req.trust_cargo || stop.stop_requested())
+        return {};
+    try {
+        auto path = state_dir() / "history.db";
+        if (!fs::exists(path)) return {};
+        private_dir();
+        const auto root = fs::canonical(req.roots.front());
+        struct stat st{};
+        if (stat(root.c_str(), &st) || !S_ISDIR(st.st_mode)) return {};
+        auto token = stop;
+        sqlite3* raw = nullptr;
+        constexpr auto flags = unsigned(SQLITE_OPEN_READONLY) | unsigned(SQLITE_OPEN_NOFOLLOW);
+        int rc = sqlite3_open_v2(path.c_str(), &raw, static_cast<int>(flags), nullptr);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+        if (rc != SQLITE_OK) return {};
+        sqlite3_progress_handler(
+            raw, 1000,
+            [](void* p) { return int(static_cast<const std::stop_token*>(p)->stop_requested()); },
+            &token);
+        const char* sql = "SELECT s.ts,f.path,f.kind,f.allocated FROM inventory_cache c "
+                          "JOIN scans s ON s.id=c.scan JOIN findings f ON f.scan=s.id "
+                          "WHERE c.root=? AND c.device=? AND c.inode=? AND s.errors=0 AND "
+                          "s.ts>=strftime('%s','now','-30 days') ORDER BY f.rowid LIMIT ?";
+        // All bound strings outlive the statement, including on early returns.
+        const auto device = std::to_string(VolumeId(st.st_dev));
+        const auto inode = std::to_string(st.st_ino);
+        sqlite3_stmt* query = nullptr;
+        if (sqlite3_prepare_v2(raw, sql, -1, &query, nullptr) != SQLITE_OK) return {};
+        std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(query, sqlite3_finalize);
+        auto bind = [&](int n, const std::string& value) {
+            return sqlite3_bind_text(query, n, value.c_str(), -1, SQLITE_STATIC) == SQLITE_OK;
+        };
+        auto limit = std::min(req.limits.cache_dirs, 4096U);
+        if (!bind(1, root.native()) || !bind(2, device) || !bind(3, inode) ||
+            sqlite3_bind_int(query, 4, int(limit + 1)) != SQLITE_OK)
+            return {};
+        auto result = std::make_shared<Snapshot>();
+        auto column = [&](int i) {
+            auto value = sqlite3_column_text(query, i);
+            return value ? std::string(reinterpret_cast<const char*>(value),
+                                       sqlite3_column_bytes(query, i))
+                         : std::string{};
+        };
+        while ((rc = sqlite3_step(query)) == SQLITE_ROW) {
+            if (stop.stop_requested() || result->rows.size() >= limit) return {};
+            result->finished = sqlite3_column_int64(query, 0);
+            auto& row = result->rows.emplace_back();
+            row.path = column(1);
+            row.kind = column(2);
+            auto bytes = sqlite3_column_int64(query, 3);
+            if (!within(row.path, root) || row.path.lexically_normal() != row.path || row.kind.empty() ||
+                bytes < 0)
+                return {};
+            row.allocated = Bytes(bytes);
+            row.partial = true;
+        }
+        if (rc == SQLITE_DONE && !result->rows.empty()) return result;
+    } catch (const std::exception&) {
+        // A missing, old, busy or inaccessible cache never blocks live discovery.
+        return {};
+    }
+#else
+    (void)req;
+    (void)stop;
+#endif
+    return {};
+}
 std::string History::text() const {
     std::ostringstream out;
     auto timestamp = [&](std::time_t time) {

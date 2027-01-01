@@ -248,8 +248,11 @@ void ChangeFeed::watch(const std::vector<fs::path>& roots, const std::stop_token
                 if (record->len && internal_change(record->name)) continue;
                 if (record->mask &
                         (IN_IGNORED | IN_Q_OVERFLOW | IN_MOVE_SELF | IN_DELETE_SELF | IN_UNMOUNT) ||
-                    ((record->mask & IN_ISDIR) && (record->mask & (IN_CREATE | IN_DELETE | IN_MOVE))))
+                    ((record->mask & IN_ISDIR) && (record->mask & (IN_CREATE | IN_DELETE | IN_MOVE)))) {
+                    // Invalidate coverage before publishing the directory change.
+                    ready = false;
                     rebuild = true;
+                }
                 auto it = tree.directories.find(record->wd);
                 if (rebuild || it == tree.directories.end() || it->second.empty()) {
                     mark();

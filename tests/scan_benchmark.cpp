@@ -1,0 +1,145 @@
+#include "application.hpp"
+#include "discovery.hpp"
+#include "monitoring.hpp"
+#include "registry.hpp"
+#include "store.hpp"
+#include <algorithm>
+#include <fstream>
+#include <iostream>
+#include <thread>
+#include <unistd.h>
+using namespace devsweep;
+namespace {
+using Clock = std::chrono::steady_clock;
+double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+// Include the real SQLite commit in end-to-end results, and measure its
+// latency independently so disk sync jitter cannot mask traversal regressions.
+struct TimedHistory final : HistoryStore {
+    LocalStore store;
+    double write_ms{};
+    History read_history() override { return store.read_history(); }
+    void record_volume(const Volume& v) override { store.record_volume(v); }
+    void record_snapshot(const Snapshot& snapshot) override {
+        auto start = Clock::now();
+        store.record_snapshot(snapshot);
+        write_ms = elapsed(start);
+    }
+};
+struct Fixture {
+    fs::path home;
+    ~Fixture() { fs::remove_all(home); }
+};
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+double median(std::vector<double>& times) {
+    std::sort(times.begin(), times.end());
+    return times.at(times.size() / 2);
+}
+} // namespace
+
+int main() try {
+    char path[] = "/tmp/devsweep-bench-XXXXXX";
+    check(mkdtemp(path), "temporary directory");
+    Fixture fixture{fs::canonical(path)};
+    setenv("HOME", path, 1);
+    auto root = fixture.home / "projects/example";
+    auto modules = root / "node_modules";
+    constexpr int branches = 64, files = 500;
+    for (int i = 0; i < branches; ++i) {
+        auto dir = modules / std::to_string(i);
+        fs::create_directories(dir);
+        for (int j = 0; j < files; ++j)
+            std::ofstream(dir / std::to_string(j)).close();
+    }
+    std::ofstream(root / "package.json") << "{}";
+    ScanRequest req;
+    req.roots = {root};
+    req.limits.cache_dirs = 4096;
+    NativeFilesystem filesystem;
+    NativeProcessRunner runner;
+    ProviderRegistry providers(filesystem, runner);
+    LocalInventory inventory(providers);
+    LocalCleanup cleanup(providers);
+    TimedHistory history;
+    MonitoringService monitoring(inventory, history);
+    Session session({inventory, cleanup, monitoring, history.store, history, history.store});
+    auto first = session.scan_shared(req);
+    check(first->rows.size() == 1 && first->entries == 2 + branches * (1 + files), "fixture coverage");
+    auto& index = *first->summaries.at(root).index;
+    size_t bytes = 0;
+    for (auto& [key, summary] : index)
+        bytes += key.size();
+    std::vector<double> full, refresh, preview, scan, incremental_scan, commits;
+    for (int i = 0; i < 8; ++i) {
+#ifdef TEST_SQLITE
+        Application restart;
+        auto load = Clock::now();
+        auto cached = restart.history().cached_inventory(req, {});
+        auto latency = elapsed(load);
+        check(cached && cached->rows.size() == 1 && !cached->generation, "startup preview");
+        if (i) preview.push_back(latency);
+#endif
+        auto file = modules / std::to_string(i) / "1";
+        std::ofstream(file) << std::string(100 + i, 'x');
+        auto start = Clock::now();
+        auto changed = session.scan_shared(req, {}, {}, {file});
+        auto incremental = elapsed(start);
+        auto write = history.write_ms;
+        start = Clock::now();
+        auto reference = session.scan_shared(req);
+        auto complete = elapsed(start);
+#ifdef TEST_SQLITE
+        check(!changed->providers.contains("History") && !reference->providers.contains("History"),
+              "history unavailable");
+#endif
+        check(!changed->errors && !reference->errors && changed->entries == reference->entries &&
+                  changed->rows.size() == 1 && reference->rows.size() == 1 &&
+                  changed->reused_directories == branches - 1 && !reference->reused_directories,
+              "branch coverage");
+        const auto& x = changed->rows.front();
+        const auto& y = reference->rows.front();
+        check(x.id == y.id && x.allocated == y.allocated && x.logical == y.logical &&
+                  x.entries == y.entries && x.fingerprint == y.fingerprint && x.latest == y.latest &&
+                  x.recovery == y.recovery && x.unsafe == y.unsafe && x.evidence == y.evidence,
+              "result parity");
+        if (i) {
+            incremental_scan.push_back(incremental - write);
+            scan.push_back(complete - history.write_ms);
+            commits.push_back(write);
+            commits.push_back(history.write_ms);
+            full.push_back(complete);
+            refresh.push_back(incremental);
+        }
+    }
+    req.limits.entries_per_second = 1;
+    std::stop_source stop;
+    Clock::time_point requested;
+    std::jthread interrupt([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        requested = Clock::now();
+        stop.request_stop();
+    });
+    auto cancelled = session.scan_shared(req, stop.get_token());
+    interrupt.join();
+    auto delay = elapsed(requested);
+    auto repeated = median(refresh), baseline = median(full);
+    auto walk = median(scan), update = median(incremental_scan);
+    std::cout << "entries=" << first->entries << " full_ms=" << baseline << " refresh_ms=" << repeated
+              << " saved_percent=" << 100 * (1 - repeated / baseline) << " cancel_ms=" << delay
+              << " full_scan_ms=" << walk << " refresh_scan_ms=" << update
+              << " history_ms=" << median(commits) << " key_bytes=" << bytes
+              << " absolute_key_bytes=" << bytes + index.size() * (root.native().size() + 1);
+    if (!preview.empty()) std::cout << " preview_ms=" << median(preview);
+    std::cout << '\n';
+    check(cancelled->interrupted && delay < 250, "cancellation exceeded 250 ms");
+    if (repeated > 0.30 * baseline)
+        std::cout << "End-to-end savings below 70% including history writes\n";
+    check(update <= 0.30 * walk, "scan saved less than 70% before history writes");
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

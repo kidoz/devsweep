@@ -1,5 +1,6 @@
 #include "changes.hpp"
 #include "controller.hpp"
+#include "plugin_manager.hpp"
 #include "report.hpp"
 #include "rule_service.hpp"
 #include "session.hpp"
@@ -45,8 +46,31 @@ std::string folded(std::string text) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return text;
 }
+struct PerformanceForm {
+    std::array<std::shared_ptr<nk::TextField>, 4> inputs;
+    std::shared_ptr<nk::CheckBox> adaptive = nk::CheckBox::create("Slow down under high system load");
+    std::vector<nk::ScopedConnection> connections;
+
+    std::optional<ScanLimits> read() const {
+        ScanLimits result;
+        std::array fields{&result.workers, &result.entries_per_second, &result.lua_kib,
+                          &result.cache_dirs};
+        for (size_t i = 0; i < fields.size(); ++i) {
+            auto text = inputs[i]->text();
+            auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), *fields[i]);
+            if (error != std::errc{} || last != text.data() + text.size()) return {};
+        }
+        result.adaptive = adaptive->is_checked();
+        if (result.workers < 1 || result.workers > 2 || result.entries_per_second > 1000000 ||
+            result.lua_kib < 64 || result.lua_kib > 1024 || result.cache_dirs > 65536)
+            return {};
+        return result;
+    }
+};
+
 struct RulePicker {
     std::vector<std::pair<fs::path, std::shared_ptr<nk::CheckBox>>> choices;
+    std::shared_ptr<nk::Button> save = nk::Button::create("Save options");
     std::shared_ptr<nk::Button> validate = nk::Button::create("Validate selected");
     std::shared_ptr<nk::TextArea> results = text_panel("Rule diagnostics", 4);
     std::shared_ptr<nk::TextArea> parameters = nk::TextArea::create();
@@ -76,9 +100,11 @@ struct RulePicker {
             check->set_sensitive(!running);
         parameters->set_sensitive(!running && count);
         remember->set_sensitive(!running);
+        profile->set_sensitive(!running);
+        save->set_sensitive(false);
         if (!running && count) {
             try {
-                options();
+                save->set_sensitive(count <= max_rule_files && !options().empty());
             } catch (const std::runtime_error& e) {
                 validate->set_sensitive(false);
                 dialog.set_response_enabled(nk::DialogResponse::Accept, false);
@@ -109,9 +135,13 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     std::optional<size_t> focused;
     std::vector<nk::ScopedConnection> connections;
     nk::ScopedConnection response;
-    std::shared_ptr<nk::Button> rules_button;
+    std::shared_ptr<nk::Button> rules_button, plugins_button;
+    std::unique_ptr<PluginManager> manager;
+    bool library_refresh{};
     std::vector<fs::path> explicit_rules;
     RulePicker picker;
+    PerformanceForm performance;
+    std::shared_ptr<nk::Button> performance_button;
     std::shared_ptr<nk::Label> header = nk::Label::create("Measuring available space"),
                                status = nk::Label::create(), alert = nk::Label::create(),
                                coverage = nk::Label::create();
@@ -166,7 +196,9 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     void controls() {
         for (auto& check : providers)
             check->set_sensitive(!busy);
+        performance_button->set_sensitive(!busy && chosen.empty());
         if (rules_button) rules_button->set_sensitive(!busy);
+        if (plugins_button) plugins_button->set_sensitive(!busy && chosen.empty());
         scan_button->set_label(busy ? "Cancel" : "Scan");
         review_button->set_label("Review (" + std::to_string(chosen.size()) + ")");
         review_button->set_sensitive(!busy && !chosen.empty() && !data->errors);
@@ -179,7 +211,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         pin->set_label(focused && data->rows[*focused].pinned ? "Unpin project" : "Pin project");
     }
     void focus(size_t source) {
-        if (source >= visible.size()) return;
+        if (!data->generation || source >= visible.size()) return;
         focused = visible[source];
         auto& f = data->rows[*focused];
         table->ensure_accessible().set_name("Storage resources • " + f.kind + " " +
@@ -274,7 +306,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                 std::to_string(visible.size()) + " of " + std::to_string(data->rows.size()) +
                 " shown   •   " +
                 (data->changes ? std::to_string(*data->changes) + " changed   •   " : "") +
-                (data->errors                                       ? "Partial coverage"
+                (!data->generation                                  ? "Cached • awaiting live scan"
+                 : data->errors                                     ? "Partial coverage"
                  : (data->reused_roots || data->reused_directories) ? "Incremental refresh"
                                                                     : "Complete walk") +
                 "   •   Last scan " + std::to_string((std::time(nullptr) - data->finished) / 60) +
@@ -340,7 +373,13 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                     post(
                         [e = std::move(e), pending](Controller& c) {
                             pending->store(false);
-                            if (e.sample)
+                            if (e.cached && !c.data->generation) {
+                                c.table->set_model(nullptr);
+                                c.data = e.cached;
+                                c.scan_notes = "Last complete inventory. Sizes may have changed. Review "
+                                               "is disabled until a live scan finishes.";
+                                c.refresh();
+                            } else if (e.sample)
                                 c.header->set_text(e.message);
                             else
                                 c.status->set_text(
@@ -379,26 +418,85 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         if (rule_feed) rule_feed->changed();
         schedule.scanned(services.now(), dirty.empty());
         chosen.clear();
-        launch([this, req = opts.request, dirty = std::move(dirty)](const std::stop_token& token,
-                                                                    const EventSink& sink) {
+        launch([this, startup = !data->finished, req = opts.request,
+                dirty = std::move(dirty)](const std::stop_token& token, const EventSink& sink) {
+            if (startup) {
+                if (auto cached = services.history.cached_inventory(req, token))
+                    sink({0, "Cached inventory", 0, {}, std::move(cached)});
+            }
             auto result = services.session.scan_shared(req, token, sink, dirty);
             return [s = std::move(result)](Controller& c) mutable { c.show(std::move(s)); };
         });
     }
-    void validate_selection() {
+    void open_performance() {
+        performance = {};
+        dialog = nk::Dialog::create("Scan performance");
+        dialog->set_minimum_panel_width(520);
+        auto content = box();
+        const auto& limits = opts.request.limits;
+        const std::array values{limits.workers, limits.entries_per_second, limits.lua_kib,
+                                limits.cache_dirs};
+        const std::array labels{"Volume workers (1–2)", "Entries per second (0–1000000, 0 unlimited)",
+                                "Lua heap per rule in KiB (64–1024)",
+                                "Cached directories (0–65536, 0 off)"};
+        for (size_t i = 0; i < values.size(); ++i) {
+            auto row = box(nk::Orientation::Horizontal);
+            auto title = nk::Label::create(labels[i]);
+            title->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+            row->append(title);
+            auto& field = performance.inputs[i];
+            field = nk::TextField::create();
+            field->set_text(std::to_string(values[i]));
+            field->ensure_accessible().set_name(labels[i]);
+            performance.connections.emplace_back(field->on_text_changed().connect([this](
+                                                                                      std::string_view) {
+                dialog->set_response_enabled(nk::DialogResponse::Accept, performance.read().has_value());
+            }));
+            row->append(field);
+            content->append(row);
+        }
+        performance.adaptive->set_checked(limits.adaptive);
+        content->append(performance.adaptive);
+        content->append(nk::Label::create("Changes apply to this window and restart the scan."));
+        dialog->set_content(content);
+        dialog->add_button("Cancel", nk::DialogResponse::Cancel);
+        dialog->add_button("Apply", nk::DialogResponse::Accept);
+        dialog->set_default_response(nk::DialogResponse::Cancel);
+        response = nk::ScopedConnection(dialog->on_response().connect([this](auto result) {
+            if (result != nk::DialogResponse::Accept || busy) return;
+            auto next = performance.read();
+            if (!next || opts.request.limits == *next) return;
+            opts.request.limits = *next;
+            if (!opts.request.roots.empty()) scan();
+        }));
+        dialog->present(window);
+    }
+    void validate_selection(bool save = false) {
         auto files = picker.selected();
         if (busy || files.empty() || files.size() > max_rule_files) return;
         picker.update(*dialog, true);
-        launch([this, files = std::move(files), options = picker.options()](const std::stop_token& token,
-                                                                            const EventSink&) {
+        launch([this, files = std::move(files), options = picker.options(), save,
+                settings = opts.request.settings, kib = opts.request.limits.lua_kib](
+                   const std::stop_token& token, const EventSink&) mutable {
             std::string message;
+            bool saved = false;
             try {
-                auto result = services.rules.validate_rules(files, token, options);
+                auto result =
+                    services.rules.validate_rules(files, token, options, settings.saved_plugins, kib);
                 message = result.text();
+                if (save && result.valid() && !token.stop_requested()) {
+                    auto next = settings;
+                    remember_options(next, result);
+                    services.settings.save_settings({settings, next});
+                    settings = std::move(next);
+                    saved = true;
+                    message = "Options saved. Apply to refresh this window.\n" + message;
+                }
             } catch (const std::exception& e) {
                 message = display(e.what());
             }
-            return [message = std::move(message)](Controller& c) {
+            return [message = std::move(message), saved, settings = std::move(settings)](Controller& c) {
+                if (saved) c.opts.request.settings = settings;
                 if (!c.dialog->is_presented()) return;
                 c.picker.update(*c.dialog);
                 c.picker.results->set_text(message);
@@ -406,6 +504,95 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         });
     }
 
+    void open_library() {
+        auto notes = plugin_notes(*data);
+        for (const auto& issue : data->plugin_issues)
+            notes.append(issue).append("\n");
+        for (const auto& [provider, state] : data->providers)
+            if (provider == "Lua" || provider.starts_with("Lua/"))
+                notes.append(provider).append(" • ").append(state).append("\n");
+        manager = std::make_unique<PluginManager>(std::move(notes),
+                                                  [this](std::string action, LibraryItem item) {
+                                                      manage_package(std::move(action), std::move(item));
+                                                  });
+        dialog = manager->dialog;
+        response = nk::ScopedConnection(dialog->on_response().connect([this](auto) {
+            if (!busy && library_refresh && !opts.request.roots.empty()) scan();
+        }));
+        library_refresh = false;
+        dialog->present(window);
+        manage_package("", {});
+    }
+
+    void manage_package(std::string action, LibraryItem item) {
+        if (busy) return;
+        manager->working();
+        launch([this, action = std::move(action), item = std::move(item),
+                settings = opts.request.settings](const std::stop_token&, const EventSink&) mutable {
+            PluginLibrary library;
+            auto file = item.entry.file;
+            bool changed = false;
+            try {
+                if (action == "toggle" || action == "reset") {
+                    auto next = settings;
+                    if (action == "reset") {
+                        std::erase_if(next.saved_plugins,
+                                      [&](const auto& pair) { return pair.second.file == file; });
+                    } else if (item.enabled)
+                        next.disabled_rules.insert(file.filename());
+                    else
+                        next.disabled_rules.erase(file.filename());
+                    services.settings.save_settings({settings, next});
+                    settings = std::move(next);
+                    changed = true;
+                    library.message = action == "reset" ? "Saved options cleared."
+                                      : item.enabled    ? "Disabled for user scans."
+                                                        : "Enabled for user scans.";
+                } else if (!action.empty()) {
+                    const auto& id = item.entry.manifest.value().plugin.id;
+                    auto argument = action == "install" || action == "update" ? file.string() : id;
+                    auto outcome = services.packages.execute({action, {argument}});
+                    if (action != "uninstall") file = outcome.entries.at(0).file;
+                    changed = true;
+                    library.message = action == "uninstall"  ? outcome.text()
+                                      : action == "rollback" ? "Restored previous version."
+                                      : action == "install"
+                                          ? "Installed. Select the file in Rules to run it."
+                                          : "Updated successfully.";
+                }
+            } catch (const std::exception& e) {
+                library.message = display(e.what());
+            }
+            library.read(services.packages, services.rules, settings);
+            return [state = std::move(library), file, settings = std::move(settings), changed,
+                    detach = action == "uninstall" || (action == "toggle" && item.enabled),
+                    reset = action == "reset", removed = action == "uninstall"](Controller& c) mutable {
+                auto& req = c.opts.request;
+                if (changed) {
+                    if (reset || detach) {
+                        for (const auto& [id, run] : c.data->plugins)
+                            if (run.source == file) req.plugin_options.erase(id);
+                        for (const auto& [id, plugin] : req.settings.saved_plugins)
+                            if (plugin.file == file) req.plugin_options.erase(id);
+                    }
+                    req.settings = std::move(settings);
+                    if (removed) std::erase(c.explicit_rules, file);
+                    if (std::find(req.rules.begin(), req.rules.end(), file) != req.rules.end()) {
+                        c.library_refresh = true;
+                        if (detach) {
+                            std::erase(req.rules, file);
+                            c.rule_feed = c.services.watch_rules(req.rules);
+                            if (req.rules.empty()) req.plugin_options.clear();
+                        }
+                    }
+                }
+                if (c.dialog->is_presented())
+                    c.manager->show(std::move(state), file);
+                else if (c.library_refresh && !req.roots.empty())
+                    c.scan();
+            };
+        });
+    }
     void open_rules(const std::vector<fs::path>& user_files, const std::string& issue) {
         picker = {};
         picker.user_files = user_files;
@@ -435,11 +622,13 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         picker.connections.emplace_back(
             picker.validate->on_clicked().connect([this] { validate_selection(); }));
         if (!user_files.empty()) content->append(picker.remember);
-        content->append(nk::Label::create("Plugin options for this window • One id.key=value per line"));
+        content->append(nk::Label::create(
+            "One id.key=value per line • Save options validates and persists these values"));
         picker.parameters->set_horizontal_size_policy(nk::SizePolicy::Expanding);
         picker.parameters->set_visible_rows(2);
         picker.parameters->set_placeholder("site.priority=80");
         picker.parameters->ensure_accessible().set_name("Plugin options");
+        // A saved setting is bound to a file. Never turn it into a window-wide override.
         std::string values;
         for (const auto& [id, params] : opts.request.plugin_options)
             for (const auto& [key, value] : params)
@@ -450,7 +639,12 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         content->append(picker.parameters);
         picker.profile->set_checked(opts.request.profile_plugins);
         content->append(picker.profile);
-        content->append(picker.validate);
+        auto actions = box(nk::Orientation::Horizontal);
+        actions->append(picker.validate);
+        actions->append(picker.save);
+        picker.connections.emplace_back(
+            picker.save->on_clicked().connect([this] { validate_selection(true); }));
+        content->append(actions);
         picker.results->set_horizontal_size_policy(nk::SizePolicy::Expanding);
         content->append(picker.results);
         auto scroll = nk::ScrollArea::create();
@@ -606,7 +800,11 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             rule_feed = services.watch_rules(explicit_rules);
             rules_button = button(top, "Rules", [this] { manage_rules(); });
             rules_button->set_horizontal_size_policy(nk::SizePolicy::Fixed);
+            plugins_button = button(top, "Plugins", [this] { open_library(); });
+            plugins_button->set_horizontal_size_policy(nk::SizePolicy::Fixed);
         }
+        performance_button = button(top, "Performance", [this] { open_performance(); });
+        performance_button->set_horizontal_size_policy(nk::SizePolicy::Fixed);
         scan_button = button(top, "Scan", [this] { scan(); });
         scan_button->set_horizontal_size_policy(nk::SizePolicy::Fixed);
         scan_button->add_style_class("suggested");
@@ -681,6 +879,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             col.expand = n == 0 ? 1 : 0;
             col.text = [this, n](auto&, size_t i) -> std::string {
                 auto& f = data->rows[visible.at(i)];
+                if (!data->generation && n == 5) return "Cached";
                 switch (n) {
                 case 0:
                     return (checked(f) ? "✓ " : "") + f.kind + "  " +

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <deque>
 #include <dirent.h>
 #include <fcntl.h>
 #include <memory>
@@ -272,10 +273,23 @@ struct Walker {
         Finding local;
         std::vector<std::string> children;
         fs::path next;
+        Directory dir;
+        OpenDirectoryInfo here;
+        fs::path path;
+        DirectoryReader::Cursor cursor;
+        size_t index{}, first_row{}, before{}, skipped{};
+        Finding *outer{}, *active{}, *candidate{};
+        DirectorySummary* summary{};
+        bool included{}, done{};
     };
+    std::string_view key(const fs::path& path) const {
+        auto relative = std::string_view(path.native()).substr(root.root.native().size());
+        if (relative.starts_with('/')) relative.remove_prefix(1);
+        return relative;
+    }
     bool reuse(BranchRefresh& cache, const fs::path& path, ino_t inode, Finding* active) {
         if (!cache.previous) return false;
-        auto found = cache.previous->find(path);
+        auto found = cache.previous->find(key(path));
         if (found == cache.previous->end()) return false;
         const auto& saved = found->second;
         if (saved.inode != inode || saved.measured != bool(active)) return false;
@@ -297,10 +311,15 @@ struct Walker {
         }
         ++cache.hits;
         // Keep descendants available for a later edit inside this branch.
-        for (auto it = found; it != cache.previous->end() && cache.next.size() < cache.limit &&
-                              within(it->first, path) && !stop.stop_requested();
-             ++it)
-            cache.next.insert(*it);
+        if (cache.next.size() < cache.limit) {
+            cache.next.insert(*found);
+            const auto prefix = found->first + "/";
+            for (auto it = cache.previous->lower_bound(prefix);
+                 it != cache.previous->end() && cache.next.size() < cache.limit &&
+                 it->first.starts_with(prefix) && !stop.stop_requested();
+                 ++it)
+                cache.next.insert(*it);
+        }
         return true;
     }
 
@@ -309,7 +328,7 @@ struct Walker {
                                     Finding* active) {
         auto& cache = *control.branches;
         if (linked || cache.next.size() >= cache.limit) return nullptr;
-        auto& summary = cache.next[path];
+        auto& summary = cache.next[std::string(key(path))];
         summary.inode = here.status.st_ino;
         summary.entries = result.entries;
         summary.links = result.links_skipped;
@@ -341,57 +360,35 @@ struct Walker {
         summary.mounts = result.mounts_skipped - summary.mounts;
     }
 
-    void walk(DIR* dir, const OpenDirectoryInfo& here, const fs::path& path, const Markers& parent,
-              const fs::path& cargo, Finding* active, bool included = true,
-              Finding* candidate = nullptr) {
-        DirectorySummary* summary = nullptr;
-        Finding* outer = active;
-        if (control.branches && path != root.root) {
-            if (reuse(*control.branches, path, here.status.st_ino, active)) return;
-            summary = begin_summary(path, here, active);
+    bool start(DirectoryState& frame, const Markers& parent, const fs::path& cargo) {
+        const auto& path = frame.path;
+        const auto& here = frame.here;
+        auto* active = frame.active;
+        if (control.branches && !frame.candidate && path != root.root) {
+            if (reuse(*control.branches, path, here.status.st_ino, active)) return false;
+            frame.summary = begin_summary(path, here, active);
         }
-        const auto first_row = result.rows.size();
-        auto before = result.errors, skipped = result.links_skipped;
-        int fd = dirfd(dir);
-        auto state = std::make_unique<DirectoryState>();
-        auto& [markers, local, children, next] = *state;
-        auto& row = active ? *active : local;
-        if (!active) record(uid, local, here.status, ".");
+        frame.first_row = result.rows.size();
+        frame.before = result.errors;
+        frame.skipped = result.links_skipped;
+        if (!active) record(uid, frame.local, here.status, ".");
         if (parent.cargo && path.filename() == "target")
-            next = path.parent_path();
+            frame.next = path.parent_path();
         else if (!cargo.empty() && path.parent_path().filename() == "target" &&
                  path.filename().string().find('-') != std::string::npos)
-            next = cargo;
-        auto descend = [&] {
-            for (auto& child : children) {
-                if (stop.stop_requested()) return;
-                try {
-                    auto sub = open_directory(fd, child.c_str());
-                    OpenDirectoryInfo opened;
-                    const auto& st = opened.status;
-                    auto child_fd = dirfd(sub.get());
-                    if (child_fd < 0 || !opened.read(child_fd)) {
-                        error(path / child);
-                        continue;
-                    }
-                    if (VolumeId(st.st_dev) != root.volume ||
-                        (here.mount && opened.mount && here.mount != opened.mount)) {
-                        ++result.mounts_skipped;
-                        row.unsafe = true;
-                    } else if (ancestors.size() >= 256 || !ancestors.insert(st.st_ino).second)
-                        error(path / child);
-                    else {
-                        walk(sub.get(), opened, path / child, markers, next, active,
-                             included && in_scope(child, path == root.root),
-                             active ? nullptr : candidate);
-                        ancestors.erase(st.st_ino);
-                    }
-                } catch (const std::system_error&) {
-                    error(path / child);
-                }
-            }
-            children.clear();
-        };
+            frame.next = cargo;
+        return true;
+    }
+    void read_batch(DirectoryState& frame, const Markers& parent, const fs::path& cargo) {
+        auto& markers = frame.markers;
+        auto& local = frame.local;
+        auto& children = frame.children;
+        auto& path = frame.path;
+        auto& active = frame.active;
+        auto& candidate = frame.candidate;
+        auto& row = active ? *active : local;
+        int fd = dirfd(frame.dir.get());
+        bool included = frame.included;
         auto visit = [&](const char* raw, const struct stat* metadata) {
             if (stop.stop_requested()) return;
             std::string_view name(raw);
@@ -442,34 +439,101 @@ struct Walker {
             } else
                 row.unsafe = true;
         };
-        // Detection needs all sibling markers. Inside a measured output, only
-        // the names in the current batch need to survive until descent.
-        auto flush = [&] {
-            if (active && !children.empty()) descend();
-        };
-        if (!reader.read(dir, here.status, stop, visit, flush)) error(path);
-        if (stop.stop_requested()) return;
-        if (!active) {
-            classify(path, here, markers, parent, cargo, local, !candidate);
+        // Classification needs all sibling markers. Inside a measured output
+        // we can yield after each batch, reusing the reader buffer for children.
+        auto status = reader.read(frame.dir.get(), frame.here.status, stop, frame.cursor, visit,
+                                  [&] { return active && !children.empty(); });
+        if (status == DirectoryReader::Result::Error) error(path);
+        frame.done = status != DirectoryReader::Result::More;
+        if (!active && !stop.stop_requested()) {
+            classify(path, frame.here, markers, parent, cargo, local, !candidate);
             if (local.custom)
                 candidate = &local;
             else if (!local.kind.empty())
                 active = &local;
         }
-        descend();
-        if (stop.stop_requested()) return;
-        if (summary) end_summary(*summary, outer);
+    }
+    void finish(DirectoryState& frame) {
+        if (frame.summary) end_summary(*frame.summary, frame.outer);
+        auto& local = frame.local;
+        auto* active = frame.active;
+        auto* candidate = frame.candidate;
+        auto& row = frame.outer ? *frame.outer : local;
         // Keep looking for native matches and Cargo manifests inside a proposed
         // rule match. Any nested native finding takes precedence over that proposal.
         if (candidate) candidate->unsafe |= row.unsafe;
-        if (active == &local || (candidate == &local && first_row == result.rows.size())) {
-            local.partial = result.errors != before;
+        if (active == &local || (candidate == &local && frame.first_row == result.rows.size())) {
+            local.partial = result.errors != frame.before;
             for (auto& [inode, link] : local.links)
                 if (link.count == link.total) local.recovery += link.blocks;
             // Only potentially actionable scopes need per-inode overlap data after measurement.
             if (!force && local.kind != "Cargo") local.links.clear();
-            if (result.links_skipped > skipped) local.evidence += " • links skipped";
+            if (result.links_skipped > frame.skipped) local.evidence += " • links skipped";
             result.rows.push_back(std::move(local));
+        }
+    }
+    void walk(Directory dir, const OpenDirectoryInfo& opened, const fs::path& resolved) {
+        // Deque growth keeps references to ancestor findings stable, even on
+        // small desktop worker stacks and in instrumented builds.
+        std::deque<DirectoryState> stack;
+        auto& first = stack.emplace_back();
+        first.dir = std::move(dir);
+        first.here = opened;
+        first.path = resolved;
+        first.included = true;
+        const Markers empty;
+        const fs::path none;
+        start(first, empty, none);
+        while (!stack.empty() && !stop.stop_requested()) {
+            auto& frame = stack.back();
+            if (frame.index == frame.children.size()) {
+                if (frame.done) {
+                    finish(frame);
+                    ancestors.erase(frame.here.status.st_ino);
+                    stack.pop_back();
+                } else {
+                    frame.children.clear();
+                    frame.index = 0;
+                    auto* parent = stack.size() > 1 ? &stack[stack.size() - 2] : nullptr;
+                    read_batch(frame, parent ? parent->markers : empty, parent ? parent->next : none);
+                }
+                continue;
+            }
+            const auto& child = frame.children[frame.index++];
+            Directory sub;
+            try {
+                sub = open_directory(dirfd(frame.dir.get()), child.c_str());
+            } catch (const std::system_error&) {
+                error(frame.path / child);
+                continue;
+            }
+            OpenDirectoryInfo info;
+            int fd = dirfd(sub.get());
+            if (fd < 0 || !info.read(fd)) {
+                error(frame.path / child);
+                continue;
+            }
+            if (VolumeId(info.status.st_dev) != root.volume ||
+                (frame.here.mount && info.mount && frame.here.mount != info.mount)) {
+                ++result.mounts_skipped;
+                (frame.outer ? *frame.outer : frame.local).unsafe = true;
+                continue;
+            }
+            if (ancestors.size() >= 256 || !ancestors.insert(info.status.st_ino).second) {
+                error(frame.path / child);
+                continue;
+            }
+            auto& next = stack.emplace_back();
+            next.dir = std::move(sub);
+            next.here = info;
+            next.path = frame.path / child;
+            next.outer = next.active = frame.active;
+            next.candidate = frame.active ? nullptr : frame.candidate;
+            next.included = frame.included && in_scope(child, frame.path == root.root);
+            if (!start(next, frame.markers, frame.next)) {
+                ancestors.erase(info.status.st_ino);
+                stack.pop_back();
+            }
         }
     }
 };
@@ -493,12 +557,12 @@ Inventory collect(const fs::path& root, const std::stop_token& stop, WalkControl
             Markers m;
             m.file(path.filename().native());
             if (m.node || m.dotnet || m.cargo || m.python || m.gradle || m.maven || m.composer ||
-                !m.manager.empty())
+                !m.manager.empty() || (rules && rules->observes(path.filename().native())))
                 parents.insert(path.parent_path());
         }
         cache->changes.merge(parents);
     }
-    walker.walk(dir.get(), opened, resolved, {}, {}, nullptr);
+    walker.walk(std::move(dir), opened, resolved);
     if (cache && (walker.result.errors || stop.stop_requested())) cache->next.clear();
     if (cache && walker.linked) {
         // A new hard link can join two previously independent branches.

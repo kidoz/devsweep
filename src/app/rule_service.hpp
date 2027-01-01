@@ -8,6 +8,7 @@ struct RuleCheck {
     std::optional<PluginIdentity> plugin;
     std::map<std::string, std::string> parameters;
     bool tested{};
+    std::map<std::string, Parameter> configured;
     int api_version() const { return plugin ? plugin_api_version : rule_api_version; }
 };
 
@@ -24,9 +25,12 @@ class RuleService {
     virtual bool rules_enabled() const = 0;
     virtual std::vector<fs::path> user_rules() const = 0;
     virtual RuleReport validate_rules(std::span<const fs::path>, const std::stop_token&,
-                                      const PluginOptions& = {}) const = 0;
+                                      const PluginOptions& = {}, const SavedPlugins& = {},
+                                      unsigned kib = 1024) const = 0;
 };
 
+void remember_options(Settings&, const RuleReport&);
+std::string saved_options_text(const SavedPlugins&, std::span<const fs::path>);
 void add_plugin_option(PluginOptions&, std::string_view);
 void add_rule_file(std::vector<fs::path>&, const fs::path&);
 } // namespace devsweep

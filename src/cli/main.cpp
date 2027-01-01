@@ -65,6 +65,13 @@ int main(int argc, char** argv) {
         auto o = application.parse(argc, argv);
         json = o.json;
         log = o.log_json;
+        if (o.command == "reset") {
+            if (log) diagnostics.event("plugins", 1, "complete");
+            std::cout << (json ? R"({"schema_version":1,"type":"plugins","action":"reset"})"
+                               : "Saved options cleared.")
+                      << '\n';
+            return 0;
+        }
         if (o.command == "packages") {
             auto result = application.packages().execute(o.package);
             if (log) diagnostics.event("plugins", result.entries.size(), "complete");
@@ -84,9 +91,15 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (o.command == "rules") {
-            auto result =
-                application.rules().validate_rules(o.request.rules, {}, o.request.plugin_options);
+            auto result = application.rules().validate_rules(
+                o.request.rules, {}, o.request.plugin_options, o.request.settings.saved_plugins);
             bool valid = result.valid();
+            if (valid && o.configure) {
+                auto next = o.request.settings;
+                remember_options(next, result);
+                application.settings().save_settings({o.request.settings, next});
+                if (!json) std::cout << "Plugin options saved.\n";
+            }
             if (log) diagnostics.event("rules", result.checks.size(), valid ? "valid" : "invalid");
             if (json)
                 std::cout << report(result) << '\n';
@@ -202,7 +215,7 @@ int main(int argc, char** argv) {
                       << "\nUsage: devsweep scan|monitor|preview|clean ROOT... [--select PATH_OR_ID] "
                          "[--rules FILE]... [--user-rules] [--plugin-option ID.KEY=VALUE] "
                          "[--profile-plugins] [--caches] "
-                         "[--scan-workers 1|2] [--scan-rate N] [--lua-memory-kib N] "
+                         "[--scan-workers 1|2] [--scan-rate N] [--scan-adaptive] [--lua-memory-kib N] "
                          "[--docker] [--temp] "
                          "[--trust-cargo] [--days N] "
                          "[--pin PATH] "
@@ -213,7 +226,9 @@ int main(int argc, char** argv) {
                          "devsweep rules validate [FILE...] [--user-rules] [--plugin-option "
                          "ID.KEY=VALUE] [--json] [--log-json]\n       "
                          "devsweep plugins init ID FILE | catalog [DIR] | installed | install FILE | "
-                         "uninstall ID [--json]\n"
+                         "update FILE | rollback ID | uninstall ID [--json]\n       "
+                         "devsweep plugins configure [FILE...] --plugin-option ID.KEY=VALUE | reset "
+                         "ID\n       "
                          "devsweep plugins list|enable|disable [FILENAME...] [--json] [--log-json]\n";
         return 2;
     }

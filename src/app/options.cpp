@@ -1,6 +1,7 @@
 #include "options.hpp"
 #include "resources.hpp"
 #include "rule_service.hpp"
+#include "rules.hpp"
 #include "state.hpp"
 #include <algorithm>
 #include <charconv>
@@ -28,7 +29,7 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
     if (o.command == "plugins") {
         auto action = next();
         if (action == "init" || action == "catalog" || action == "installed" || action == "install" ||
-            action == "uninstall") {
+            action == "uninstall" || action == "update" || action == "rollback") {
             o.command = "packages";
             o.package.action = action;
             while (i < argc) {
@@ -44,7 +45,28 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
             }
             return o;
         }
-        if (action == "validate")
+        if (action == "reset") {
+            auto id = next();
+            if (!valid_plugin_key(id)) throw std::runtime_error("Expected a plugin ID");
+            while (i < argc) {
+                auto arg = next();
+                if (arg == "--json")
+                    o.json = true;
+                else if (arg == "--log-json")
+                    o.log_json = true;
+                else
+                    throw std::runtime_error("Unexpected reset option");
+            }
+            auto settings = store.load_settings();
+            auto previous = settings;
+            if (!settings.saved_plugins.erase(id))
+                throw std::runtime_error("No saved options for " + id);
+            store.save_settings({previous, settings});
+            o.command = "reset";
+            return o;
+        }
+        o.configure = action == "configure";
+        if (action == "validate" || o.configure)
             o.command = "rules";
         else {
             if (!rules || !rules->rules_enabled())
@@ -84,7 +106,7 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
     } else if (o.command == "rules" && next() != "validate")
         throw std::runtime_error("Expected rules validate");
     const bool validate = o.command == "rules";
-    if (!validate) r.settings = store.load_settings();
+    r.settings = store.load_settings();
     bool user_rules = false;
     if ((desktop || o.command == "history") && i == argc) return o;
     if (!validate && o.command != "scan" && o.command != "clean" && o.command != "monitor" &&
@@ -115,9 +137,12 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
             add_rule_file(r.rules, arg);
         } else if (arg == "--profile-plugins" && o.command != "monitor")
             r.profile_plugins = true;
-        else if (o.command == "scan" &&
-                 (arg == "--scan-workers" || arg == "--scan-rate" || arg == "--lua-memory-kib" ||
-                  (desktop && arg == "--scan-cache-dirs"))) {
+        else if (o.command == "scan" && arg == "--scan-adaptive") {
+            scan_options = true;
+            r.limits.adaptive = true;
+        } else if (o.command == "scan" &&
+                   (arg == "--scan-workers" || arg == "--scan-rate" || arg == "--lua-memory-kib" ||
+                    (desktop && arg == "--scan-cache-dirs"))) {
             scan_options = true;
             auto value = number();
             if (arg == "--scan-workers") {
@@ -175,11 +200,12 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
     if (user_rules || (validate && r.rules.empty())) {
         auto files = rules->user_rules();
         if (files.empty()) throw std::runtime_error("No user rules or installed plugins found");
-        if (validate) r.settings = store.load_settings();
         for (const auto& file : files)
             if (!r.settings.disabled_rules.contains(file.filename())) add_rule_file(r.rules, file);
         if (validate && r.rules.empty()) throw std::runtime_error("No enabled plugins");
     }
+    if (o.configure && r.plugin_options.empty())
+        throw std::runtime_error("Provide --plugin-option ID.KEY=VALUE");
     if (r.rules.empty() && !r.plugin_options.empty())
         throw std::runtime_error("Select rules for plugin options");
     if (validate || o.command == "history" ||

@@ -67,9 +67,10 @@ class RefreshSchedule {
                (last_event && now - last_scan >= 30s && now - *last_event >= 2s);
     }
     std::set<fs::path> dirty(Clock::time_point now, bool native, const ScanRequest& request) const {
-        if (!native || pending.all || (request.roots.size() < 2 && !request.limits.cache_dirs) ||
-            !request.rules.empty() || request.caches || request.docker || request.temporary ||
-            request.trust_cargo || reconcile(now, native, request))
+        if (!native || pending.all ||
+            (!request.limits.cache_dirs && (request.roots.size() < 2 || !request.rules.empty())) ||
+            request.caches || request.docker || request.temporary || request.trust_cargo ||
+            reconcile(now, native, request))
             return {};
         return pending.paths;
     }

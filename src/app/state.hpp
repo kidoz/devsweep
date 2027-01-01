@@ -35,6 +35,11 @@ class HistoryStore {
   public:
     virtual ~HistoryStore() = default;
     virtual History read_history() = 0;
+    // A generation-zero display preview never enters Session or cleanup.
+    virtual std::shared_ptr<const Snapshot> cached_inventory(const ScanRequest&,
+                                                             const std::stop_token&) {
+        return {};
+    }
     virtual void record_snapshot(const Snapshot&) = 0;
     virtual void record_volume(const Volume&) = 0;
 };

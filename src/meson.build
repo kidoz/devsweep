@@ -53,7 +53,7 @@ space_app_dep = declare_dependency(
 )
 
 if nk.found()
-  controller = static_library('desktop_controller', 'desktop/session_controller.cpp',
+  controller = static_library('desktop_controller', 'desktop/session_controller.cpp', 'desktop/plugin_manager.cpp',
     dependencies : [space_app_dep, nk],
   )
   controller_dep = declare_dependency(

@@ -502,6 +502,163 @@ class Plugins(Fixture):
             self.assertEqual(snap["providers"]["Lua/site"], "Available")
             self.assertFalse(snap["resources"][0]["eligible"])
 
+    def test_persistent_typed_options(self):
+        self.invoke("--pin", self.root, "--monitor-seconds", "45", rules=False)
+        settings = self.home / ".devsweep/settings"
+        args = [
+            "configure",
+            self.script,
+            "--plugin-option",
+            "site.priority=82",
+            "--plugin-option",
+            "site.require_assets=false",
+            "--plugin-option",
+            'site.folder=my "site"',
+        ]
+        self.assertTrue(self.manage(*args)["valid"])
+        current = settings.read_text()
+        self.assertIn("devsweep-4", current)
+        for token in ("boolean", "integer", "string", "pin ", "monitor-seconds 45"):
+            self.assertIn(token, current)
+        self.assertEqual(settings.stat().st_mode & 0o077, 0)
+        self.assertEqual(self.invoke()["resources"], [])
+        folder = self.root / 'my "site"'
+        folder.mkdir()
+        (folder / "index.html").touch()
+        self.assertEqual(self.invoke()["resources"][0]["score"], 82)
+        self.assertEqual(
+            self.invoke("--plugin-option", "site.priority=24")["resources"][0]["score"],
+            24,
+        )
+        self.assertEqual(self.invoke()["resources"][0]["score"], 82)
+        other = self.invoke("--rules", self.example, rules=False)["resources"][0]
+        self.assertEqual(other["score"], 60)
+        self.manage(
+            "configure", self.script, "--plugin-option", "site.priority=261", status=1
+        )
+        self.manage(
+            "configure", self.script, "--plugin-option", "site.priority=text", status=1
+        )
+        self.assertEqual(settings.read_text(), current)
+        self.manage("configure", self.script, "--plugin-option", "site.priority=81")
+        self.assertEqual(self.invoke()["resources"][0]["score"], 81)
+        self.manage("reset", "site")
+        self.assertTrue(settings.read_text().startswith("devsweep-2\n"))
+        self.assertEqual(self.invoke()["resources"][0]["score"], 60)
+        self.manage("reset", "site", status=2)
+
+    def test_malformed_option_records(self):
+        base = self.home / ".devsweep"
+        base.mkdir(mode=0o700)
+        settings = base / "settings"
+        prefix = "devsweep-4\nmonitor-seconds 45\n"
+        for record in [
+            'site "relative" x boolean true',
+            'site "/a.lua" x integer invalid',
+            'site "/a.lua" x binary 1',
+            'site "/a.lua" x boolean no',
+            'site "/a.lua" x string "val"\nplugin-option site "/a.lua" x integer 4',
+        ]:
+            settings.write_text(prefix + "plugin-option " + record + "\n")
+            self.invoke(status=2)
+
+    def test_update_and_rollback(self):
+        file = self.package("demo")
+        original = file.read_text()
+        (item,) = self.manage("install", file)["packages"]
+        installed = Path(item["path"])
+        self.manage("configure", "--plugin-option", "demo.folder=dist")
+        self.manage("disable", "demo.lua")
+        self.manage("update", file, status=2)
+        self.manage("rollback", "demo", status=2)
+        for bad in (
+            original.replace("1.0.0", "0.9.9"),
+            original.replace("1.0.0", "1.1.0").replace("== 70", "== 80"),
+            original.replace("1.0.0", "1.1.0").replace(
+                'folder = "public"', "folder = 3"
+            ),
+        ):
+            file.write_text(bad)
+            self.manage("update", file, status=2)
+            self.assertEqual(installed.read_text(), original)
+        for version in ["1.2.0", "1.10.0"]:
+            file.write_text(original.replace("1.0.0", version))
+            update = self.manage("update", file)["packages"][0]
+            self.assertEqual(update["version"], version)
+            self.assertEqual(installed.read_bytes(), file.read_bytes())
+        self.assertEqual(
+            self.manage("installed")["packages"][0]["rollback_version"], "1.2.0"
+        )
+        self.assertFalse(self.manage("list")["plugins"][0]["enabled"])
+        self.manage("enable", "demo.lua")
+        (report,) = self.invoke("--user-rules", rules=False)["plugin_reports"]
+        self.assertEqual(report["summary"], "dist outputs found 0")
+        previous = installed.parent / ".previous/demo.lua"
+        old = previous.read_bytes()
+        previous.write_text("invalid")
+        self.manage("rollback", "demo", status=2)
+        self.assertEqual(installed.read_bytes(), file.read_bytes())
+        previous.write_bytes(old)
+        self.manage("rollback", "demo")
+        self.assertEqual(installed.read_text(), original.replace("1.0.0", "1.2.0"))
+        self.manage("rollback", "demo", status=2)
+        self.manage("uninstall", "demo")
+        self.manage("install", file)
+        self.manage("rollback", "demo", status=2)
+
+    def test_update_preserves_dependency_pins(self):
+        base = self.package("base")
+        original = base.read_text()
+        self.manage("install", base)
+        self.manage("install", self.package("child", ["base@1.0.0"]))
+        base.write_text(original.replace("1.0.0", "2.0.0"))
+        catalog = self.manage("catalog", self.home)["packages"]
+        entry = next(e for e in catalog if e.get("id") == "base")
+        self.assertEqual(entry["installed_version"], "1.0.0")
+        self.assertFalse(entry["compatible"])
+        self.manage("update", base, status=2)
+        self.manage("uninstall", "child")
+        self.manage("update", base)
+        self.manage("install", self.package("child", ["base@2.0.0"]))
+        self.manage("rollback", "base", status=2)
+        self.assertTrue(self.validate()["valid"])
+
+    def test_library(self):
+        library = self.example.parents[1] / "packages"
+        scripts = sorted(library.glob("*.lua"))
+        self.assertTrue(self.validate(*scripts)["valid"])
+        fixtures = [
+            ("angular", ".angular", "angular.json", "cache", True),
+            ("astro", "dist", "astro.config.mjs", "_astro", True),
+            ("nuxt", ".nuxt", "nuxt.config.ts", "tsconfig.json", False),
+            ("swiftpm", ".build", "Package.swift", "build.db", False),
+            ("mix", "_build", "mix.exs", "dev", True),
+            ("zig", ".zig-cache", "build.zig", "o", True),
+        ]
+        for key, folder, parent, marker, subdir in fixtures:
+            script = library / (key + ".lua")
+            self.manage("install", script)
+            output = self.root / key / folder
+            output.mkdir(parents=True)
+            (output.parent / parent).touch()
+            self.assertEqual(
+                self.invoke("--rules", script, rules=False)["resources"], []
+            )
+            if subdir:
+                (output / marker).mkdir()
+            else:
+                (output / marker).touch()
+        scan = self.invoke("--user-rules", "--profile-plugins", rules=False)
+        self.assertEqual(
+            {row["plugin"]["id"] for row in scan["resources"]}, {f[0] for f in fixtures}
+        )
+        self.assertTrue(
+            all(
+                not row["eligible"] and row["estimated_bytes"] is None
+                for row in scan["resources"]
+            )
+        )
+
     def test_metadata_and_self_test(self):
         report = self.manage("validate", self.example)
         self.assertTrue(report["valid"])

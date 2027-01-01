@@ -1,4 +1,5 @@
 #include "application.hpp"
+#include "cleanup_fixture.hpp"
 #include "controller.hpp"
 #include "report.hpp"
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <nk/widgets/button.h>
 #include <nk/widgets/chart_view.h>
 #include <nk/widgets/check_box.h>
+#include <nk/widgets/combo_box.h>
 #include <nk/widgets/data_table.h>
 #include <nk/widgets/dialog.h>
 #include <nk/widgets/progress_bar.h>
@@ -49,6 +51,7 @@ void require(bool ok, std::source_location loc = std::source_location::current()
 }
 } // namespace
 int main(int argc, char** argv) try {
+    CleanupFixture fixture;
     char path[] = "/tmp/devsweep-dashboard-XXXXXX";
     require(mkdtemp(path) != nullptr);
     auto root = fs::canonical(path);
@@ -78,6 +81,17 @@ esac
     fs::create_directories(user_rule.parent_path());
     fs::permissions(root / ".devsweep", fs::perms::owner_all);
     std::ofstream(user_rule) << R"(return {api_version=3})";
+    auto catalog = root / ".devsweep/catalog";
+    fs::create_directory(catalog);
+    auto create_package = [&](const std::string& version) {
+        std::ofstream(catalog / ("demo-" + version + ".lua"))
+            << R"(-- devsweep-package {"format":1,"id":"demo","name":"Demo","version":")" << version
+            << R"(","api_version":2,"requires":[]}
+return {api_version=2,id="demo",name="Demo",version=")"
+            << version << R"(",markers={},detect=function() end})";
+    };
+    create_package("1.0.0");
+    create_package("2.0.0");
     auto plugin = user_rule.parent_path() / "site.lua";
     std::ofstream(plugin) << R"(return {api_version=2,id="site",name="Site plugin",version="1.0.0",
       parameters={priority=15},markers={},detect=function(d,p) if d.name=="generated" then
@@ -93,8 +107,8 @@ esac
     std::ostringstream logs;
     Diagnostics diagnostics(logs);
     opts.log_json = true;
-    DashboardServices services{session, application.settings(), application.history(), diagnostics,
-                               application.rules()};
+    DashboardServices services{session,     application.settings(), application.history(),
+                               diagnostics, application.rules(),    application.packages()};
     auto now = std::chrono::steady_clock::now();
     services.now = [&] { return now; };
     FakeFeed* feed = nullptr;
@@ -120,11 +134,33 @@ esac
         require(b && b->is_sensitive());
         b->on_clicked().emit();
     };
-    int stage = 0;
+    int stage = -2;
     SnapshotId previous{};
     (void)app.event_loop().set_interval(std::chrono::milliseconds(100), [&] {
         auto* table = find<nk::DataTable>(window.child());
         if (!table || !table->model() || !find<nk::Button>(window.child(), "Scan")) return;
+        if (stage < 0) {
+            click("Performance");
+            auto* dialog = dashboard_owner->dialog.get();
+            require(dialog && dialog->is_presented());
+            auto* workers = find<nk::TextField>(dialog);
+            auto* apply = find<nk::Button>(dialog, "Apply");
+            require(workers && apply);
+            if (stage == -2) {
+                workers->set_text("0");
+                require(!apply->is_sensitive());
+                workers->set_text("1");
+                require(apply->is_sensitive());
+                require(bool(window.inspector().capture_debug_screenshot()));
+                previous = session.snapshot().generation;
+                dialog->close(nk::DialogResponse::Accept);
+            } else {
+                require(workers->text() == "1" && session.snapshot().generation > previous);
+                dialog->close(nk::DialogResponse::Cancel);
+            }
+            ++stage;
+            return;
+        }
         if (stage == 0) {
             require(table->model()->row_count() == 2);
             require(session.snapshot().rows.size() == 2);
@@ -134,6 +170,7 @@ esac
             table->selection_model()->select(0);
             require(table->ensure_accessible().name().find("go-build") != std::string_view::npos);
             click("Add to review");
+            require(!find<nk::Button>(window.child(), "Performance")->is_sensitive());
             click("All resources");
             require(table->ensure_accessible().name() == "Storage resources");
             require(find<nk::TextArea>(window.child())->text().find("go-build") == std::string::npos);
@@ -279,11 +316,31 @@ esac
                 require(
                     std::any_of(session.snapshot().rows.begin(), session.snapshot().rows.end(),
                                 [](const auto& row) { return row.plugin && row.plugin->score == 92; }));
-                click("Rules");
+                click("Plugins");
                 ++stage;
                 return;
             }
             if (stage == 9) {
+                auto* stats = find<nk::TextArea>(dialog, "Plugin diagnostics");
+                require(stats && stats->text().find("bytes peak") != std::string::npos);
+                require(stats->text().find("NuGet") == std::string::npos);
+                require(bool(window.inspector().capture_debug_screenshot()));
+                dialog->close(nk::DialogResponse::Close);
+                click("Rules");
+                ++stage;
+                return;
+            }
+            if (stage == 10) {
+                auto* save = find<nk::Button>(dialog, "Save options");
+                require(save && save->is_sensitive());
+                save->on_clicked().emit();
+                ++stage;
+                return;
+            }
+            if (stage == 11) {
+                require(std::get<int>(
+                            application.settings().load_settings().saved_plugins.at("site").values.at(
+                                "priority")) == 83);
                 require(dialog && dialog->is_presented());
                 auto* site = find<nk::CheckBox>(dialog, plugin.string());
                 require(site && site->is_checked());
@@ -294,9 +351,69 @@ esac
                 ++stage;
                 return;
             }
+            require(table->model()->row_count() == 0 && !session.snapshot().providers.contains("Lua"));
+            if (stage == 12) {
+                click("Plugins");
+                ++stage;
+                return;
+            }
+            auto* library = find<nk::ComboBox>(dialog);
+            require(library && dialog->is_presented());
+            auto select = [&](std::string_view name) {
+                for (size_t i = 0; i < library->item_count(); ++i)
+                    if (library->item(i).find(name) != std::string::npos) {
+                        library->set_selected_index(static_cast<int>(i));
+                        return;
+                    }
+                require(false);
+            };
+            auto act = [&](std::string_view label) {
+                auto* button = find<nk::Button>(dialog, label);
+                require(button && button->is_sensitive());
+                button->on_clicked().emit();
+                ++stage;
+            };
+            if (stage == 13) {
+                select("site.lua");
+                act("Reset options");
+                return;
+            }
+            if (stage == 14) {
+                require(application.settings().load_settings().saved_plugins.empty());
+                select("Demo  1.0.0");
+                act("Install");
+                return;
+            }
+            if (stage == 15) {
+                select("Installed");
+                act("Disable");
+                return;
+            }
+            if (stage == 16) {
+                require(application.settings().load_settings().disabled_rules.contains("demo.lua"));
+                act("Enable");
+                return;
+            }
+            if (stage == 17) {
+                select("Demo  2.0.0");
+                act("Update");
+                return;
+            }
+            if (stage == 18) {
+                require(library->selected_text().find("2.0.0") != std::string::npos);
+                require(bool(window.inspector().capture_debug_screenshot()));
+                act("Roll back");
+                return;
+            }
+            if (stage == 19) {
+                require(library->selected_text().find("1.0.0") != std::string::npos);
+                act("Uninstall");
+                return;
+            }
             require(application.settings().load_settings().disabled_rules ==
                     std::set<fs::path>{"extra.lua"});
-            require(table->model()->row_count() == 0 && !session.snapshot().providers.contains("Lua"));
+            require(!fs::exists(root / ".devsweep/plugins/demo.lua"));
+            dialog->close(nk::DialogResponse::Close);
 #else
             require(!find<nk::Button>(window.child(), "Rules"));
 #endif

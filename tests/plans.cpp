@@ -1,4 +1,5 @@
 #include "application.hpp"
+#include "cleanup_fixture.hpp"
 #include <fstream>
 #include <iostream>
 #include <unistd.h>
@@ -17,6 +18,7 @@ template <class F> void reject(F attempt) {
 }
 } // namespace
 int main() try {
+    CleanupFixture fixture;
     char path[] = "/tmp/devsweep-plan-XXXXXX";
     require(mkdtemp(path) != nullptr);
     auto root = fs::canonical(path);

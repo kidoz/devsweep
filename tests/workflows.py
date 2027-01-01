@@ -5,6 +5,7 @@ import pty
 import select
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -460,4 +461,12 @@ class Workflows(unittest.TestCase):
         self.assertTrue(outside.exists())
 
 
-unittest.main(verbosity=2)
+# Share the fixture lock with dashboard and plan tests across build trees.
+path = f"/tmp/devsweep-fixture-{os.geteuid()}.lock"
+flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+with os.fdopen(os.open(path, flags, 0o600), "r+") as fixture:
+    info = os.fstat(fixture.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        raise RuntimeError("Invalid fixture lock")
+    fcntl.flock(fixture, fcntl.LOCK_EX)
+    unittest.main(verbosity=2)

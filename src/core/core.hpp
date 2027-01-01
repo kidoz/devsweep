@@ -92,6 +92,13 @@ struct PluginFinding {
     unsigned score{};
     bool operator==(const PluginFinding&) const = default;
 };
+using Parameter = std::variant<bool, int, std::string>;
+struct SavedPlugin {
+    fs::path file;
+    std::map<std::string, Parameter> values;
+    bool operator==(const SavedPlugin&) const = default;
+};
+using SavedPlugins = std::map<std::string, SavedPlugin>;
 using PluginOptions = std::map<std::string, std::map<std::string, std::string>>;
 struct Finding {
     ResourceId id;
@@ -129,6 +136,7 @@ struct Settings {
     }
     std::set<fs::path> pins;
     std::set<fs::path> disabled_rules;
+    SavedPlugins saved_plugins;
     std::map<VolumeId, Bytes> targets;
     std::chrono::seconds monitor_interval{default_interval};
     Bytes target(VolumeId id) const {
@@ -145,6 +153,12 @@ struct ScanLimits {
     unsigned entries_per_second{};
     unsigned lua_kib{1024};
     unsigned cache_dirs{};
+    bool adaptive{};
+    unsigned rate_for(double load_per_cpu) const {
+        if (!adaptive || load_per_cpu < 0.75) return entries_per_second;
+        const unsigned cap = load_per_cpu >= 1.0 ? 5000 : 20000;
+        return entries_per_second && entries_per_second < cap ? entries_per_second : cap;
+    }
     bool operator==(const ScanLimits&) const = default;
 };
 struct ScanRequest {
@@ -166,7 +180,8 @@ struct DirectorySummary {
     Bytes logical{}, allocated{}, fingerprint{}, recorded{};
     std::time_t latest{};
 };
-using DirectoryIndex = std::map<fs::path, DirectorySummary>;
+// Each root already owns the absolute prefix. Store only relative native bytes.
+using DirectoryIndex = std::map<std::string, DirectorySummary, std::less<>>;
 // Per-root counts let a desktop refresh reuse findings without a per-file index.
 struct RootSummary {
     DirectoryId identity;
@@ -176,11 +191,13 @@ struct RootSummary {
 struct Snapshot : Inventory {
     std::map<fs::path, RootSummary> summaries;
     size_t reused_roots{}, reused_directories{};
+    std::vector<std::string> indexed_rules;
     SnapshotId generation{};
     std::vector<fs::path> roots;
     std::map<VolumeId, Volume> volumes;
     std::map<std::string, std::string> providers;
     std::map<std::string, PluginRun> plugins;
+    std::set<std::string> plugin_issues;
     bool profiled{};
     std::time_t started{}, finished{};
     bool interrupted{};
@@ -220,6 +237,7 @@ struct Event {
     std::string message;
     std::size_t entries{};
     std::optional<Volume> sample{};
+    std::shared_ptr<const Snapshot> cached{};
 };
 using EventSink = std::function<void(Event)>;
 struct MonitorOptions {

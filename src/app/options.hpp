@@ -12,7 +12,7 @@ struct Options {
     ScanRequest request;
     Policy policy;
     std::vector<std::string> selections;
-    bool old_only{}, progress{}, json{}, log_json{};
+    bool configure{}, old_only{}, progress{}, json{}, log_json{};
 };
 Options options(int argc, char** argv, VolumeSampler&, SettingsStore&, bool desktop = false,
                 RuleService* rules = nullptr);

@@ -22,7 +22,11 @@ bool valid_version(std::string_view);
 bool valid_plugin_key(std::string_view);
 bool valid_plugin_text(std::string_view);
 
-using Parameter = std::variant<bool, int, std::string>;
+std::string parameter_type(const Parameter&);
+std::string parameter_text(const Parameter&);
+Parameter parse_parameter(std::string_view type, std::string_view text);
+class InventoryRules;
+void apply_saved(InventoryRules&, const fs::path&, const SavedPlugins&);
 struct Detection {
     std::string label;
     std::optional<PluginFinding> plugin;
@@ -39,7 +43,7 @@ class InventoryRules {
     std::span<const std::string> marker_names() const { return markers; }
     std::optional<PluginIdentity> plugin;
     std::map<std::string, Parameter> parameters;
-    bool reporting{};
+    bool reporting{}, incremental{};
     virtual Bytes peak_bytes() const { return 0; }
     virtual PluginAdvice report(const PluginTotals&) { return {}; }
     virtual bool self_test() { return false; }
@@ -97,6 +101,7 @@ class RuleSet {
         : bindings(options), profile(profile) {}
     std::vector<std::string> issues;
     void add(const fs::path&, std::unique_ptr<InventoryRules>);
+    bool observes(std::string_view name) const { return targets.contains(name); }
     void observe(MarkerSets&, std::string_view, bool directory) const;
     RuleMatch detect(std::string_view name, const MarkerSets&, const MarkerSets&);
 };

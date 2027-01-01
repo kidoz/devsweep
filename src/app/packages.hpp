@@ -16,6 +16,7 @@ struct PackageEntry {
     std::optional<PackageManifest> manifest;
     std::string error;
     bool installed{};
+    std::string installed_version{}, rollback_version{};
 };
 struct PackageResult {
     std::string action;

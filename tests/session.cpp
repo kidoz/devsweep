@@ -15,6 +15,13 @@ int main() try {
     require(mkdtemp(path) != nullptr);
     setenv("HOME", path, 1);
     Application application;
+    ScanLimits limits;
+    require(!limits.rate_for(2));
+    limits.adaptive = true;
+    require(!limits.rate_for(0.74) && limits.rate_for(0.75) == 20000 && limits.rate_for(1) == 5000 &&
+            !limits.rate_for(0.2));
+    limits.entries_per_second = 100;
+    require(limits.rate_for(2) == 100 && limits.rate_for(0.1) == 100);
     char program[] = "devsweep-desktop", cache[] = "--scan-cache-dirs", limit[] = "65536";
     char* args[] = {program, cache, limit};
     require(application.parse(1, args, true).request.limits.cache_dirs == 4096);

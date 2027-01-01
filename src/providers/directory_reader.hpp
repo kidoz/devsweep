@@ -125,39 +125,44 @@ class DirectoryReader {
 #endif
 
   public:
-    bool read(DIR* dir, const struct stat& here, const std::stop_token& stop, auto visit, auto flush) {
+    enum class Result : std::uint8_t { More, Done, Error };
+    struct Cursor {
+        enum class Mode : std::uint8_t { Initial, Bulk, Single } mode = Mode::Initial;
+    };
+    Result read(DIR* dir, const struct stat& here, const std::stop_token& stop, Cursor& cursor,
+                auto visit, auto yield) {
 #ifdef __APPLE__
-        // Directory size is only a cost hint. Tiny directories favor readdir.
-        if (here.st_size >= 1024) {
+        // A cursor belongs to one open descriptor. Never replay a partial bulk read.
+        if (here.st_size >= 1024 && cursor.mode != Cursor::Mode::Single) {
             if (!buffer) buffer = std::make_unique<char[]>(capacity);
             struct attrlist attrs{};
             attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
             attrs.commonattr = common | unsigned(ATTR_CMN_RETURNED_ATTRS) | unsigned(ATTR_CMN_ERROR);
             attrs.fileattr = file;
-            bool first = true;
             while (!stop.stop_requested()) {
                 int count =
                     getattrlistbulk(dirfd(dir), &attrs, buffer.get(), capacity, FSOPT_PACK_INVAL_ATTRS);
                 if (count < 0) {
                     if (errno == EINTR) continue;
-                    // Never replay a partially consumed directory into the totals.
-                    if (!first) return false;
+                    if (cursor.mode == Cursor::Mode::Bulk) return Result::Error;
                     rewinddir(dir);
+                    cursor.mode = Cursor::Mode::Single;
                     break;
                 }
-                if (!count) return true;
-                first = false;
-                if (!batch(count, visit)) return false;
-                flush();
+                if (!count) return Result::Done;
+                cursor.mode = Cursor::Mode::Bulk;
+                if (!batch(count, visit)) return Result::Error;
+                if (yield()) return Result::More;
             }
         }
 #else
         (void)here;
+        (void)cursor;
 #endif
         while (!stop.stop_requested()) {
             errno = 0;
             auto entry = readdir(dir);
-            if (!entry) return errno == 0;
+            if (!entry) return errno == 0 ? Result::Done : Result::Error;
 #ifdef __linux__
             // Link targets are never inspected. DT_UNKNOWN still uses fstatat.
             if (entry->d_type == DT_LNK) {
@@ -168,9 +173,9 @@ class DirectoryReader {
             }
 #endif
             visit(entry->d_name, nullptr);
-            flush();
+            if (yield()) return Result::More;
         }
-        return true;
+        return Result::Done;
     }
 };
 } // namespace devsweep

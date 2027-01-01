@@ -5,6 +5,30 @@
 #include <algorithm>
 
 namespace devsweep {
+void remember_options(Settings& settings, const RuleReport& report) {
+    if (!report.valid()) throw std::runtime_error("Validate plugin options before saving");
+    for (const auto& check : report.checks)
+        if (check.plugin && !check.configured.empty()) {
+            auto& saved = settings.saved_plugins[check.plugin->id];
+            if (saved.file != check.file) saved = {check.file, {}};
+            for (const auto& [key, value] : check.configured)
+                saved.values[key] = value;
+        }
+}
+std::string saved_options_text(const SavedPlugins& saved, std::span<const fs::path> files) {
+    std::string text;
+    for (const auto& [id, plugin] : saved) {
+        if (std::find(files.begin(), files.end(), plugin.file) == files.end()) continue;
+        for (const auto& [key, value] : plugin.values)
+            text.append(id)
+                .append(".")
+                .append(key)
+                .append("=")
+                .append(parameter_text(value))
+                .append("\n");
+    }
+    return text;
+}
 void add_plugin_option(PluginOptions& options, std::string_view assignment) {
     auto dot = assignment.find('.');
     auto equals = assignment.find('=');
@@ -63,7 +87,8 @@ std::vector<fs::path> LocalInventory::user_rules() const {
 }
 
 RuleReport LocalInventory::validate_rules(std::span<const fs::path> paths, const std::stop_token& stop,
-                                          const PluginOptions& options) const {
+                                          const PluginOptions& options, const SavedPlugins& saved,
+                                          unsigned kib) const {
     if (!create_rules) throw std::runtime_error("Lua inventory rules disabled in this build");
     if (paths.empty() || paths.size() > max_rule_files)
         throw std::runtime_error("Select between 1 and 16 rules files");
@@ -74,13 +99,15 @@ RuleReport LocalInventory::validate_rules(std::span<const fs::path> paths, const
         RuleCheck check;
         check.file = source.file;
         try {
-            auto detector = source.create(create_rules, stop);
+            auto detector = source.create(create_rules, stop, kib);
             check.plugin = detector->plugin;
             for (const auto& [key, value] : detector->parameters)
-                check.parameters[key] = std::holds_alternative<bool>(value)  ? "boolean"
-                                        : std::holds_alternative<int>(value) ? "integer"
-                                                                             : "string";
+                check.parameters[key] = parameter_type(value);
+            apply_saved(*detector, source.file, saved);
             bindings.bind(*detector);
+            if (check.plugin && options.contains(check.plugin->id))
+                for (const auto& [key, _] : options.at(check.plugin->id))
+                    check.configured.emplace(key, detector->parameters.at(key));
             probe_rule(*detector);
             check.tested = detector->self_test();
         } catch (const std::runtime_error& e) {

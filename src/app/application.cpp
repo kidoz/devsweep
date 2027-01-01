@@ -8,12 +8,12 @@
 namespace devsweep {
 struct Application::Components {
     NativeFilesystem files;
-    LocalPackages packages{files, lua_rules()};
     NativeProcessRunner runner;
     ProviderRegistry providers{files, runner};
     LocalInventory inventory{providers, lua_rules()};
     LocalCleanup cleanup{providers};
     LocalStore store;
+    LocalPackages packages{files, lua_rules(), store};
     MonitoringService monitoring{inventory, store};
     Session session{{.inventory = inventory,
                      .cleanup = cleanup,
