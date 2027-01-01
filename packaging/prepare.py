@@ -12,7 +12,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from release import ROOT, check, package_names, version
+from release import NODALKIT_DYLIB, ROOT, check, package_names, version
 
 REPO = "kidoz/devsweep"
 
@@ -68,7 +68,7 @@ def notarize(source, dest, work, identity, profile):
     run("codesign", "--verify", "--deep", "--strict", app)
     # Sign nested code first. Signing the bundle covers the main executable.
     for target in (
-        app / "Contents/Frameworks/libNodalKit.dylib",
+        app / "Contents/Frameworks" / NODALKIT_DYLIB,
         app / "Contents/MacOS/devsweep",
         app,
     ):

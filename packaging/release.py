@@ -12,6 +12,7 @@ from email.parser import BytesParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+NODALKIT_DYLIB = "libNodalKit.0.11.dylib"
 VERSION = re.compile(r"project\('devsweep',\s*'cpp',\s*version\s*:\s*'(\d+\.\d+\.\d+)'")
 
 
@@ -75,7 +76,7 @@ def check_mac(path, release):
         for entry in (
             "MacOS/devsweep",
             "MacOS/devsweep-desktop",
-            "Frameworks/libNodalKit.dylib",
+            f"Frameworks/{NODALKIT_DYLIB}",
         ):
             with archive.open(base + entry) as binary:
                 # Little-endian Mach-O 64 header and CPU_TYPE_ARM64.

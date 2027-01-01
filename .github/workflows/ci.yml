@@ -50,7 +50,7 @@ jobs:
         run: |
           meson subprojects download json-c sqlite3 lua nodalkit
           meson setup out --buildtype=release --wrap-mode=nodownload -Dwerror=true -Ddesktop=enabled -Dhistory=enabled
-          PKG_CONFIG_PATH="$PWD/out/meson-uninstalled" pkg-config --exact-version=0.10.0 nodalkit-uninstalled
+          PKG_CONFIG_PATH="$PWD/out/meson-uninstalled" pkg-config --exact-version=0.11.0 nodalkit-uninstalled
           meson test -C out 'sdk consumer' --print-errorlogs
       - run: |
           meson compile -C out
@@ -117,7 +117,7 @@ jobs:
           dpkg --path-include='/usr/share/doc/devsweep/*' -i artifacts/*.deb
           test -z "$(dpkg -V devsweep)"
           test -f /usr/share/doc/devsweep/docs/README.md
-          ldd /usr/bin/devsweep-desktop | grep 'libNodalKit.so => /'
+          ldd /usr/bin/devsweep-desktop | grep -F 'libNodalKit.so.0.11 => /'
           runuser -u tester -- sh -e <<'EOF'
           export XDG_RUNTIME_DIR=$(mktemp -d) WAYLAND_DISPLAY=devsweep
           weston -B headless --socket=devsweep --idle-time=0 &

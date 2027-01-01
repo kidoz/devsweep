@@ -125,7 +125,7 @@ class Preparation(unittest.TestCase):
                 signs = [cmd for cmd in commands if "--sign" in cmd]
                 self.assertEqual(
                     [cmd[-1].name for cmd in signs],
-                    ["libNodalKit.dylib", "devsweep", "DevSweep.app"],
+                    ["libNodalKit.0.11.dylib", "devsweep", "DevSweep.app"],
                 )
                 self.assertTrue(
                     all("--timestamp" in cmd and "runtime" in cmd for cmd in signs)

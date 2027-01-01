@@ -130,6 +130,9 @@ def debian(targets, version, work, dest):
     cli, desktop, library = stage(
         targets, usr / "bin", usr / "lib/devsweep", usr / "share/doc/devsweep"
     )
+    # Meson builds the full version, but the loader requests the minor SONAME.
+    soname = output("patchelf", "--print-soname", library)
+    library = library.rename(library.with_name(soname))
     output("patchelf", "--set-rpath", "$ORIGIN/../lib/devsweep", desktop)
     entry = ROOT / "packaging/devsweep.desktop"
     output("desktop-file-validate", entry)

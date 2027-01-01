@@ -11,6 +11,7 @@
 #include <nk/platform/events.h>
 #include <nk/platform/window.h>
 #include <nk/platform/window_inspector.h>
+#include <nk/render/snapshot_context.h>
 #include <nk/widgets/button.h>
 #include <nk/widgets/chart_view.h>
 #include <nk/widgets/check_box.h>
@@ -25,6 +26,7 @@
 #include <sstream>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 using namespace devsweep;
 namespace {
@@ -51,6 +53,19 @@ template <class T> T* find(nk::Widget* widget, std::string_view label = {}) {
 }
 void require(bool ok, std::source_location loc = std::source_location::current()) {
     if (!ok) throw std::runtime_error("Dashboard check failed at " + std::to_string(loc.line()));
+}
+
+std::vector<nk::Point> text_positions(const nk::Widget& widget) {
+    nk::SnapshotContext context;
+    widget.snapshot(context);
+    std::vector<nk::Point> positions;
+    auto collect = [&](auto& self, const nk::RenderNode& node) -> void {
+        if (node.kind() == nk::RenderNodeKind::Text) positions.push_back(node.bounds().origin());
+        for (const auto& child : node.children())
+            self(self, *child);
+    };
+    collect(collect, *context.take_root());
+    return positions;
 }
 } // namespace
 int main(int argc, char** argv) try {
@@ -194,7 +209,26 @@ return {api_version=2,id="demo",name="Demo",version=")"
             require(!find<nk::Button>(window.child(), "Review (0)")->is_sensitive());
             click("Package caches (!)");
             require(table->model()->row_count() == 1);
-            table->selection_model()->select(0);
+            auto* search = find<nk::TextField>(window.child());
+            require(search && search->ensure_accessible().name() == "Filter resources");
+            search->grab_focus();
+            require(!nk::has_flag(table->state_flags(), nk::StateFlags::Focused));
+            const auto before = text_positions(*table);
+            require(before.size() > table->columns().size());
+            const auto body = table->allocation();
+            for (auto type : {nk::MouseEvent::Type::Press, nk::MouseEvent::Type::Release}) {
+                window.dispatch_mouse_event(
+                    {.type = type,
+                     .x = body.x + 20,
+                     .y = body.y + table->header_height() + table->row_height() / 2,
+                     .button = 1});
+            }
+            require(nk::has_flag(table->state_flags(), nk::StateFlags::Focused));
+            require(table->selection_model()->is_selected(0));
+            require(text_positions(*table) == before);
+            search->grab_focus();
+            require(!nk::has_flag(table->state_flags(), nk::StateFlags::Focused));
+            require(text_positions(*table) == before);
             require(table->ensure_accessible().name().find("go-build") != std::string_view::npos);
             click("Add to review");
             require(!find<nk::Button>(window.child(), "Performance")->is_sensitive());
@@ -203,8 +237,6 @@ return {api_version=2,id="demo",name="Demo",version=")"
             require(find<nk::TextArea>(window.child(), "Resource details")->text().find("go-build") ==
                     std::string::npos);
             require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
-            auto* search = find<nk::TextField>(window.child());
-            require(search && search->ensure_accessible().name() == "Filter resources");
             search->set_text("NoDe_MoDuLeS");
             require(table->model()->row_count() == 1);
             search->set_text("no-such-resource");
