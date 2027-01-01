@@ -1,11 +1,13 @@
 #include "monitoring.hpp"
 #include "options.hpp"
+#include "report.hpp"
 #include "resources.hpp"
 #include "session.hpp"
 #include "state.hpp"
 #include <future>
 #include <iostream>
 #include <source_location>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -130,6 +132,32 @@ void test_concurrent_monitor() {
     require(!resources.executed && store.receipts.empty());
 }
 
+void test_diagnostics() {
+    std::ostringstream stream;
+    Diagnostics diagnostics(stream, [] { return std::time_t{42}; });
+    Snapshot snapshot;
+    snapshot.providers["Cargo"] = "private/provider/path";
+    {
+        std::jthread a([&] {
+            for (int n = 0; n < 100; ++n)
+                diagnostics.scan(snapshot);
+        });
+        std::jthread b([&] {
+            for (int n = 0; n < 100; ++n)
+                diagnostics.event("monitor", 0, "sample");
+        });
+    }
+    std::istringstream input(stream.str());
+    size_t lines = 0;
+    for (std::string line; std::getline(input, line);) {
+        require(line.starts_with('{') && line.ends_with('}') && line.find('{', 1) == std::string::npos &&
+                line.find("\"time\":42") != std::string::npos &&
+                line.find("private") == std::string::npos);
+        ++lines;
+    }
+    require(lines == 300);
+}
+
 void test_cleanup() {
     FakeResources resources;
     MemoryStore store;
@@ -148,6 +176,24 @@ void test_cleanup() {
     auto apply = [&](PlanId id) { return session.apply(id, {id, true}).at(0); };
 
     auto id = preview();
+    std::stop_source pre_cancelled;
+    pre_cancelled.request_stop();
+    std::vector ids{session.snapshot().rows.at(0).id};
+    auto before = resources.prepared;
+    try {
+        session.preview(session.snapshot().generation, ids, {}, pre_cancelled.get_token());
+        require(false);
+    } catch (const std::runtime_error& e) {
+        require(std::string_view(e.what()) == "Cancelled");
+    }
+    require(resources.prepared == before && !resources.executed);
+    try {
+        apply(id);
+        require(false);
+    } catch (const std::runtime_error& e) {
+        require(std::string_view(e.what()).starts_with("Confirmation"));
+    }
+    id = preview();
     now += 5min;
     require(apply(id).reason == "Expired or changed scope");
     id = preview();
@@ -194,6 +240,7 @@ int main() {
     try {
         test_settings_and_monitor();
         test_concurrent_monitor();
+        test_diagnostics();
         test_cleanup();
         std::cout << "Injected settings, monitoring, expiry, journal and verification passed\n";
     } catch (const std::exception& e) {

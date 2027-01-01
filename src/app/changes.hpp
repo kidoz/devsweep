@@ -1,11 +1,20 @@
 #pragma once
 #include "core.hpp"
 #include <atomic>
+#include <memory>
 #include <thread>
 
 namespace devsweep {
 // VCS marker creation itself still matters for cleanup eligibility.
 bool internal_change(std::string_view path);
+class ChangeSource {
+  public:
+    virtual ~ChangeSource() = default;
+    virtual bool active() const = 0;
+    virtual bool changed() = 0;
+};
+using ChangeFactory = std::function<std::unique_ptr<ChangeSource>(const std::vector<fs::path>&)>;
+std::unique_ptr<ChangeSource> native_changes(const std::vector<fs::path>&);
 
 // All decisions run on the UI thread. Pending changes survive a busy window.
 class RefreshSchedule {
@@ -30,14 +39,14 @@ class RefreshSchedule {
 };
 
 // A hint to refresh the inventory. No event authorizes a cleanup.
-class ChangeFeed {
+class ChangeFeed final : public ChangeSource {
     std::atomic_bool dirty{}, ready{};
     std::jthread worker;
     void watch(const std::vector<fs::path>&, const std::stop_token&);
 
   public:
     explicit ChangeFeed(std::vector<fs::path>);
-    bool active() const { return ready.load(); }
-    bool changed() { return dirty.exchange(false); }
+    bool active() const override { return ready.load(); }
+    bool changed() override { return dirty.exchange(false); }
 };
 } // namespace devsweep

@@ -21,6 +21,9 @@ bool internal_change(std::string_view path) {
            path.find("/.devsweep/") != path.npos || path.find("/.git/") != path.npos ||
            path.find("/.hg/") != path.npos || path.find("/.svn/") != path.npos;
 }
+std::unique_ptr<ChangeSource> native_changes(const std::vector<fs::path>& roots) {
+    return std::make_unique<ChangeFeed>(roots);
+}
 ChangeFeed::ChangeFeed(std::vector<fs::path> roots)
     : worker([this, roots = std::move(roots)](const std::stop_token& stop) {
           try {

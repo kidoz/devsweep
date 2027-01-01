@@ -1,5 +1,4 @@
 #include "report.hpp"
-#include <iostream>
 #include <json.h>
 #include <memory>
 #include <mutex>
@@ -125,35 +124,32 @@ void snapshot(Object obj, const Snapshot& s, const Options& options) {
         number(row, "estimated_bytes", f.action ? std::optional(f.recovery) : std::nullopt);
     }
 }
-void log_line(const char* event, size_t count, const char* status, const std::string& provider = {}) {
-    static std::mutex guard;
-    auto doc = document(event);
-    number(doc.get(), "time", std::time(nullptr));
-    put(doc.get(), "status", status);
-    number(doc.get(), "count", count);
-    if (!provider.empty()) put(doc.get(), "provider", provider);
-    std::lock_guard lock(guard);
-    std::cerr << encode(doc) << '\n';
-}
 } // namespace
 bool matches_age(const Finding& f, const Options& o) {
     return !o.old_only || (f.latest && f.latest <= std::time(nullptr) - 86400LL * o.policy.days);
 }
-void diagnostic(const char* event, const char* status, size_t count) {
-    log_line(event, count, status);
+void Diagnostics::event(const char* type, size_t count, const char* status,
+                        const std::string& provider) {
+    std::lock_guard lock(guard);
+    auto doc = document(type);
+    number(doc.get(), "time", now());
+    put(doc.get(), "status", status);
+    number(doc.get(), "count", count);
+    if (!provider.empty()) put(doc.get(), "provider", provider);
+    output << encode(doc) << '\n';
 }
-void diagnose(const Snapshot& s) {
+void Diagnostics::scan(const Snapshot& s) {
     for (const auto& [name, value] : s.providers)
-        log_line("provider", 0,
-                 value == "Available"            ? "available"
-                 : value == "No populated cache" ? "empty"
-                                                 : "limited",
-                 name);
-    diagnostic("scan", s.interrupted ? "interrupted" : s.errors ? "partial" : "complete", s.rows.size());
+        event("provider", 0,
+              value == "Available"            ? "available"
+              : value == "No populated cache" ? "empty"
+                                              : "limited",
+              name);
+    event("scan", s.rows.size(), s.interrupted ? "interrupted" : s.errors ? "partial" : "complete");
 }
-void diagnose(const Receipt& receipt) {
+void Diagnostics::cleanup(const Receipt& receipt) {
     for (const auto& out : receipt)
-        diagnostic("cleanup", out.state.c_str(), 1);
+        event("cleanup", 1, out.state.c_str());
 }
 std::string error_report(const char* message) {
     auto doc = document("error");

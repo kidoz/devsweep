@@ -24,6 +24,14 @@ int main() try {
     auto cancelled = s.scan(req, source.get_token());
     require(cancelled.interrupted && s.snapshot().generation == first.generation);
     auto root = fs::path(path);
+    auto missing = req;
+    missing.roots = {root / "deleted"};
+    require(s.scan(missing, source.get_token()).interrupted);
+    std::stop_source during;
+    auto stopped = s.scan(req, during.get_token(), [&](const Event& e) {
+        if (e.sample) during.request_stop();
+    });
+    require(stopped.interrupted && !stopped.entries && s.snapshot().generation == first.generation);
     fs::create_directories(root / "node_modules/lib");
     std::ofstream(root / "package.json") << "{}";
     auto file = root / "node_modules/lib/deep";

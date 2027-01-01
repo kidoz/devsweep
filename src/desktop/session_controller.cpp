@@ -46,9 +46,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     nk::Application& app;
     nk::Window& window;
     Options opts;
-    Session& session;
-    SettingsStore& settings;
-    HistoryStore& history;
+    DashboardServices services;
     Snapshot data;
     std::vector<ResourceId> chosen;
     std::vector<size_t> visible;
@@ -78,15 +76,12 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     std::shared_ptr<nk::Button> next_volume;
     std::optional<VolumeId> volume;
     bool viewing_history{};
-    std::optional<ChangeFeed> feed;
-    using Clock = std::chrono::steady_clock;
+    std::unique_ptr<ChangeSource> feed;
     RefreshSchedule schedule;
     std::jthread worker, monitor;
 
-    Controller(nk::Application& app, nk::Window& window, Options o, Session& session,
-               SettingsStore& settings, HistoryStore& history)
-        : app(app), window(window), opts(std::move(o)), session(session), settings(settings),
-          history(history) {}
+    Controller(nk::Application& app, nk::Window& window, Options o, DashboardServices services)
+        : app(app), window(window), opts(std::move(o)), services(std::move(services)) {}
     ~Controller() {
         worker.request_stop();
         monitor.request_stop();
@@ -132,7 +127,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         controls();
     }
     void show_history() {
-        auto records = history.read_history();
+        auto records = services.history.read_history();
         if (!volume && !records.samples.empty()) volume = records.samples.front().volume;
         std::vector<nk::ChartPoint> points;
         for (auto it = records.samples.rbegin(); it != records.samples.rend(); ++it) {
@@ -222,7 +217,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                                std::to_string((std::time(nullptr) - data.finished) / 60) + " min ago");
     }
     void show(Snapshot s) {
-        if (opts.log_json) diagnose(s);
+        if (opts.log_json) services.diagnostics.scan(s);
         if (s.interrupted) {
             status->set_text("Interrupted. Previous results retained. Scan again before review.");
             for (auto& [name, msg] : s.providers)
@@ -289,7 +284,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             } catch (const std::exception& e) {
                 post(
                     [msg = std::string(e.what())](Controller& c) {
-                        if (c.opts.log_json) diagnostic("operation", "error");
+                        if (c.opts.log_json) c.services.diagnostics.event("operation", 0, "error");
                         c.status->set_text(msg);
                     },
                     true);
@@ -310,19 +305,22 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             header->set_visible(true);
             start_monitor();
         }
-        schedule.scanned(Clock::now());
+        // This walk covers queued events. Events during the walk stay pending.
+        if (feed) feed->changed();
+        schedule.scanned(services.now());
         chosen.clear();
         launch([this, req = opts.request](const std::stop_token& token, const EventSink& sink) {
-            auto result = session.scan(req, token, sink);
+            auto result = services.session.scan(req, token, sink);
             return [s = std::move(result)](Controller& c) mutable { c.show(std::move(s)); };
         });
     }
     void apply(PlanId id) {
         chosen.clear();
+        schedule.scanned(services.now());
         launch([this, id, req = opts.request](const std::stop_token& token, const EventSink& sink) {
-            auto receipt = session.apply(id, {id, true}, token, sink);
-            if (opts.log_json) diagnose(receipt);
-            auto after = session.scan(req, token, sink);
+            auto receipt = services.session.apply(id, {id, true}, token, sink);
+            if (opts.log_json) services.diagnostics.cleanup(receipt);
+            auto after = services.session.scan(req, token, sink);
             return [after = std::move(after), receipt = std::move(receipt)](Controller& c) mutable {
                 c.filter = -1;
                 c.opts.old_only = false;
@@ -360,15 +358,16 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             nk::ScopedConnection(dialog->on_response().connect([this, id = plan.revision](auto result) {
                 if (result == nk::DialogResponse::Accept) apply(id);
             }));
-        dialog->present(window);
+        services.present(*dialog, window);
     }
     void start_monitor() {
-        feed.emplace(opts.request.roots);
+        feed = services.watch(opts.request.roots);
         monitor = std::jthread(
             [this, weak = weak_from_this(), roots = opts.request.roots,
              interval = opts.request.settings.monitor_interval](const std::stop_token& token) {
-                session.monitor({roots, interval}, token, [&](Event e) {
-                    if (opts.log_json) diagnostic("monitor", e.sample ? e.message.c_str() : "error");
+                services.session.monitor({roots, interval}, token, [&](Event e) {
+                    if (opts.log_json)
+                        services.diagnostics.event("monitor", 0, e.sample ? e.message.c_str() : "error");
                     app.event_loop().post([weak, e = std::move(e)] {
                         auto c = weak.lock();
                         if (!c || !e.sample) return;
@@ -547,7 +546,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
                 pins.erase(f.owners.front());
             else
                 pins.insert(f.owners.front());
-            settings.save_settings({opts.request.settings, next});
+            services.settings.save_settings({opts.request.settings, next});
             opts.request.settings = std::move(next);
             scan();
         });
@@ -564,8 +563,8 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         review_button = button(detail, "Review", [this] {
             launch([this, ids = chosen, id = data.generation,
                     p = opts.policy](const std::stop_token& stop, const EventSink&) {
-                auto plan = session.preview(id, ids, p, stop);
-                if (opts.log_json) diagnostic("preview", "ready", plan.items.size());
+                auto plan = services.session.preview(id, ids, p, stop);
+                if (opts.log_json) services.diagnostics.event("preview", plan.items.size(), "ready");
                 return [plan = std::move(plan)](Controller& c) { c.confirm(plan); };
             });
         });
@@ -583,7 +582,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             auto next = opts.request.settings;
             for (auto& [id, _] : data.volumes)
                 next.targets[id] = GiB * v;
-            settings.save_settings({opts.request.settings, next});
+            services.settings.save_settings({opts.request.settings, next});
             opts.request.settings = std::move(next);
             scan();
         });
@@ -607,7 +606,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
         (void)app.event_loop().set_interval(1s, [weak = weak_from_this()] {
             if (auto c = weak.lock(); c && !c->busy) {
                 if (!c->feed) return;
-                auto now = Clock::now();
+                auto now = c->services.now();
                 if (c->feed->changed()) c->schedule.changed(now);
                 if (c->data.finished && !c->viewing_history && c->chosen.empty() && !c->focused &&
                     (!c->dialog || !c->dialog->is_presented()) &&
@@ -618,10 +617,12 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     }
 };
 } // namespace
+void present_review(nk::Dialog& dialog, nk::Window& window) {
+    dialog.present(window);
+}
 std::shared_ptr<Dashboard> dashboard(nk::Application& app, nk::Window& window, Options opts,
-                                     Session& session, SettingsStore& settings, HistoryStore& history) {
-    auto controller =
-        std::make_shared<Controller>(app, window, std::move(opts), session, settings, history);
+                                     DashboardServices services) {
+    auto controller = std::make_shared<Controller>(app, window, std::move(opts), std::move(services));
     controller->setup();
     return controller;
 }

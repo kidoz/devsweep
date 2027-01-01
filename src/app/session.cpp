@@ -37,6 +37,7 @@ Session::Session(SessionServices services, std::function<Clock::time_point()> no
 Snapshot Session::scan(ScanRequest req, const std::stop_token& stop, const EventSink& sink) {
     authoritative.reset();
     auto result = services.inventory.discover(req, ++generation, stop, sink);
+    result.interrupted |= stop.stop_requested();
     if (!result.interrupted) {
 #ifndef HAVE_SQLITE
         result.providers["History"] = "SQLite disabled, inventory only";
@@ -64,6 +65,7 @@ Plan Session::preview(SnapshotId id, std::span<const ResourceId> ids, const Poli
         throw std::runtime_error("Select resources from a complete, current scan");
     Plan plan{++revision, id, {}, {}};
     for (auto& key : ids) {
+        if (stop.stop_requested()) throw std::runtime_error("Cancelled");
         auto it =
             std::find_if(current.rows.begin(), current.rows.end(), [&](auto& f) { return f.id == key; });
         if (it == current.rows.end() || std::count(ids.begin(), ids.end(), key) != 1)
@@ -76,6 +78,7 @@ Plan Session::preview(SnapshotId id, std::span<const ResourceId> ids, const Poli
         item.expiry = now() + std::chrono::minutes(5);
         plan.items.push_back(std::move(item));
     }
+    if (stop.stop_requested()) throw std::runtime_error("Cancelled");
     estimate(plan);
     policy = p;
     authoritative = plan;

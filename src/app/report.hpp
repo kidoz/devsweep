@@ -1,6 +1,8 @@
 #pragma once
 #include "options.hpp"
 #include "state.hpp"
+#include <mutex>
+#include <ostream>
 
 namespace devsweep {
 bool matches_age(const Finding&, const Options&);
@@ -11,7 +13,17 @@ std::string report(const Options&, const Snapshot&, const Plan* = nullptr, const
 std::string error_report(const char*);
 
 // Diagnostics never include paths, raw provider output or exception text.
-void diagnose(const Snapshot&);
-void diagnose(const Receipt&);
-void diagnostic(const char* event, const char* status, size_t count = 0);
+class Diagnostics {
+    std::ostream& output;
+    std::function<std::time_t()> now;
+    std::mutex guard;
+
+  public:
+    explicit Diagnostics(
+        std::ostream& output, std::function<std::time_t()> now = [] { return std::time(nullptr); })
+        : output(output), now(std::move(now)) {}
+    void scan(const Snapshot&);
+    void cleanup(const Receipt&);
+    void event(const char* type, size_t count, const char* status, const std::string& provider = {});
+};
 } // namespace devsweep

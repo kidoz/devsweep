@@ -52,6 +52,7 @@ void render(const Snapshot& s, const Options& options) {
 }
 } // namespace
 int main(int argc, char** argv) {
+    Diagnostics diagnostics(std::cerr);
     bool json = false, log = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
@@ -66,7 +67,7 @@ int main(int argc, char** argv) {
         auto& session = application.session();
         if (o.command == "history") {
             auto history = application.history().read_history();
-            if (log) diagnostic("history", "read", history.samples.size());
+            if (log) diagnostics.event("history", history.samples.size(), "read");
             std::cout << (json ? report(history) : history.text()) << '\n';
             return 0;
         }
@@ -81,7 +82,7 @@ int main(int argc, char** argv) {
         if (o.command == "monitor") {
             session.monitor({o.request.roots, o.request.settings.monitor_interval}, stop, [&](Event e) {
                 if (e.sample) e.sample->target = o.request.settings.target(e.sample->id);
-                if (log) diagnostic("monitor", e.sample ? e.message.c_str() : "error");
+                if (log) diagnostics.event("monitor", 0, e.sample ? e.message.c_str() : "error");
                 if (json)
                     std::cout << report(e) << '\n' << std::flush;
                 else
@@ -92,12 +93,12 @@ int main(int argc, char** argv) {
         }
         auto progress = [&](const Event& e) {
             if (o.progress && (log || json))
-                diagnostic("progress", "running", e.entries);
+                diagnostics.event("progress", e.entries, "running");
             else if (o.progress)
                 std::cerr << e.message << " " << e.entries << '\n';
         };
         auto snap = session.scan(o.request, stop, progress);
-        if (log) diagnose(snap);
+        if (log) diagnostics.scan(snap);
         if (!json)
             render(snap, o);
         else if (snap.errors || snap.interrupted || o.command == "scan")
@@ -112,7 +113,7 @@ int main(int argc, char** argv) {
             ids.push_back(match->id);
         }
         auto plan = session.preview(snap.generation, ids, o.policy, stop);
-        if (log) diagnostic("preview", "ready", plan.items.size());
+        if (log) diagnostics.event("preview", plan.items.size(), "ready");
         if (!json)
             std::cout << review(plan, snap) << '\n';
         else if (o.command == "preview")
@@ -132,7 +133,7 @@ int main(int argc, char** argv) {
         if (json) prompt << review(plan, snap) << '\n';
         prompt << "Type " << phrase << " to confirm this plan: " << std::flush;
         if (!std::getline(std::cin, answer) || answer != phrase) {
-            if (log) diagnostic("cleanup", "cancelled");
+            if (log) diagnostics.event("cleanup", 0, "cancelled");
             if (json)
                 std::cout << report(o, snap, &plan, nullptr, nullptr, true) << '\n';
             else
@@ -141,7 +142,7 @@ int main(int argc, char** argv) {
         }
         bool ok = true;
         auto receipt = session.apply(plan.revision, {plan.revision, true}, stop, progress);
-        if (log) diagnose(receipt);
+        if (log) diagnostics.cleanup(receipt);
         for (auto& out : receipt) {
             ok &= out.state == "Completed";
             if (json) continue;
@@ -155,14 +156,14 @@ int main(int argc, char** argv) {
         std::optional<Snapshot> after;
         if (!stop.stop_requested()) {
             after = session.scan(o.request, stop, progress);
-            if (log) diagnose(*after);
+            if (log) diagnostics.scan(*after);
             if (!json) render(*after, o);
             ok &= !after->interrupted && !after->errors;
         }
         if (json) std::cout << report(o, snap, &plan, &receipt, after ? &*after : nullptr) << '\n';
         return ok ? 0 : 1;
     } catch (const std::exception& e) {
-        if (log) diagnostic("command", "error");
+        if (log) diagnostics.event("command", 0, "error");
         if (json)
             std::cout << error_report(e.what()) << '\n';
         else if (!log)

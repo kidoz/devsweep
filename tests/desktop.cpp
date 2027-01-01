@@ -1,10 +1,13 @@
 #include "application.hpp"
 #include "controller.hpp"
+#include "report.hpp"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <nk/model/abstract_list_model.h>
 #include <nk/model/selection_model.h>
 #include <nk/platform/application.h>
+#include <nk/platform/events.h>
 #include <nk/platform/window.h>
 #include <nk/platform/window_inspector.h>
 #include <nk/widgets/button.h>
@@ -15,10 +18,17 @@
 #include <nk/widgets/text_area.h>
 #include <nk/widgets/text_field.h>
 #include <source_location>
+#include <sstream>
 #include <unistd.h>
+#include <utility>
 
 using namespace devsweep;
 namespace {
+struct FakeFeed final : ChangeSource {
+    bool pending{};
+    bool active() const override { return true; }
+    bool changed() override { return std::exchange(pending, false); }
+};
 template <class T> T* find(nk::Widget* widget, std::string_view label = {}) {
     if (!widget) return nullptr;
     if (auto match = dynamic_cast<T*>(widget)) {
@@ -62,8 +72,29 @@ esac
     opts.request.caches = true;
     Application application;
     auto& session = application.session();
-    auto dashboard_owner =
-        dashboard(app, window, opts, session, application.settings(), application.history());
+    std::ostringstream logs;
+    Diagnostics diagnostics(logs);
+    opts.log_json = true;
+    DashboardServices services{session, application.settings(), application.history(), diagnostics};
+    auto now = std::chrono::steady_clock::now();
+    services.now = [&] { return now; };
+    FakeFeed* feed = nullptr;
+    services.watch = [&](const std::vector<fs::path>& roots) {
+        require(roots == opts.request.roots);
+        auto fake = std::make_unique<FakeFeed>();
+        feed = fake.get();
+        return fake;
+    };
+    int presentations = 0;
+    services.present = [&](nk::Dialog& dialog, nk::Window& host) {
+        present_review(dialog, host);
+        // Native deactivation clears focus before the next timer tick.
+        auto* cancel = find<nk::Button>(&dialog, "Cancel");
+        require(cancel && nk::has_flag(cancel->state_flags(), nk::StateFlags::Focused));
+        ++presentations;
+    };
+    auto dashboard_owner = dashboard(app, window, opts, std::move(services));
+    require(feed != nullptr);
     window.present();
     auto click = [&](std::string_view label) {
         auto* b = find<nk::Button>(window.child(), label);
@@ -71,6 +102,7 @@ esac
         b->on_clicked().emit();
     };
     int stage = 0;
+    SnapshotId previous{};
     (void)app.event_loop().set_interval(std::chrono::milliseconds(100), [&] {
         auto* table = find<nk::DataTable>(window.child());
         if (!table || !table->model() || !find<nk::Button>(window.child(), "Scan")) return;
@@ -107,17 +139,18 @@ esac
             if (!dialog || !dialog->is_presented()) return;
             require(find<nk::TextArea>(dialog)->text().find(file.parent_path().parent_path().string()) !=
                     std::string::npos);
-            require(nk::has_flag(find<nk::Button>(dialog, "Cancel")->state_flags(),
-                                 nk::StateFlags::Focused));
+            require(presentations == stage);
             require(bool(window.inspector().capture_debug_screenshot()));
             if (stage == 1) {
-                dialog->close(nk::DialogResponse::Cancel);
+                require(dialog->handle_key_event(
+                    {.type = nk::KeyEvent::Type::Press, .key = nk::KeyCode::Return}));
+                require(!dialog->is_presented());
                 require(fs::exists(file));
                 click("Review (1)");
             } else
                 dialog->close(nk::DialogResponse::Accept);
             ++stage;
-        } else {
+        } else if (stage == 3) {
             require(!fs::exists(file) && fs::exists(root / "project/package.json"));
             require(find<nk::Button>(window.child(), "Review (0)") != nullptr);
             application.history().record_volume({99999, root, 1000000000000000ULL, 0, 0});
@@ -130,6 +163,19 @@ esac
             require(find<nk::TextArea>(window.child())->text().find("Completed") != std::string::npos);
             click("All resources");
             require(table->is_visible() && !chart->is_visible());
+            fs::create_directories(root / "project/new/__pycache__");
+            std::ofstream(root / "project/new/a.py") << "pass";
+            std::ofstream(root / "project/new/__pycache__/a.pyc") << "fixture";
+            previous = session.snapshot().generation;
+            feed->pending = true;
+            now += std::chrono::minutes(1);
+            ++stage;
+        } else {
+            if (feed->pending) return;
+            now += std::chrono::seconds(3);
+            if (session.snapshot().generation == previous) return;
+            require(std::any_of(session.snapshot().rows.begin(), session.snapshot().rows.end(),
+                                [](const auto& row) { return row.kind == "Python bytecode"; }));
             std::cout
                 << "Selection, sort, filter, modal cancellation and confirmed fixture cleanup passed\n";
             app.quit();
@@ -141,6 +187,8 @@ esac
     });
     int result = app.run();
     dashboard_owner.reset();
+    require(logs.str().find("\"type\":\"cleanup\"") != std::string::npos);
+    require(logs.str().find(root.string()) == std::string::npos);
     fs::remove_all(root);
     return result;
 } catch (const std::exception& e) {
