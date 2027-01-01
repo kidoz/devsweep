@@ -1,5 +1,6 @@
 #pragma once
 #include "options.hpp"
+#include "rule_service.hpp"
 #include "session.hpp"
 #include "state.hpp"
 #include <memory>
@@ -14,6 +15,7 @@ class Application {
     Application();
     ~Application();
     Options parse(int argc, char** argv, bool desktop = false);
+    RuleService& rules();
     Session& session();
     SettingsStore& settings();
     HistoryStore& history();

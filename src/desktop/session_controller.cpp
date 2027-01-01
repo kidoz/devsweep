@@ -1,6 +1,7 @@
 #include "changes.hpp"
 #include "controller.hpp"
 #include "report.hpp"
+#include "rule_service.hpp"
 #include "session.hpp"
 #include "state.hpp"
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <nk/widgets/dialog.h>
 #include <nk/widgets/label.h>
 #include <nk/widgets/progress_bar.h>
+#include <nk/widgets/scroll_area.h>
 #include <nk/widgets/text_area.h>
 #include <nk/widgets/text_field.h>
 #include <thread>
@@ -42,6 +44,33 @@ std::string folded(std::string text) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return text;
 }
+struct RulePicker {
+    std::vector<std::pair<fs::path, std::shared_ptr<nk::CheckBox>>> choices;
+    std::shared_ptr<nk::Button> validate = nk::Button::create("Validate selected");
+    std::shared_ptr<nk::TextArea> results = text_panel("Rule diagnostics", 5);
+    std::vector<nk::ScopedConnection> connections;
+
+    std::vector<fs::path> selected() const {
+        std::vector<fs::path> files;
+        for (const auto& [file, check] : choices)
+            if (check->is_checked()) files.push_back(file);
+        return files;
+    }
+
+    void update(nk::Dialog& dialog, bool running = false) {
+        auto count = selected().size();
+        for (auto& [file, check] : choices)
+            check->set_sensitive(!running);
+        validate->set_sensitive(!running && count && count <= max_rule_files);
+        dialog.set_response_enabled(nk::DialogResponse::Accept, !running && count <= max_rule_files);
+        results->set_text(running ? "Validating…"
+                          : count > max_rule_files
+                              ? "Select at most 16 files."
+                              : std::to_string(count) +
+                                    " selected for this window. Clear all checks to disable rules.");
+    }
+};
+
 struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     nk::Application& app;
     nk::Window& window;
@@ -53,6 +82,9 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     std::optional<size_t> focused;
     std::vector<nk::ScopedConnection> connections;
     nk::ScopedConnection response;
+    std::shared_ptr<nk::Button> rules_button;
+    std::vector<fs::path> explicit_rules;
+    RulePicker picker;
     std::shared_ptr<nk::Label> header = nk::Label::create("Measuring available space"),
                                status = nk::Label::create(), alert = nk::Label::create(),
                                coverage = nk::Label::create();
@@ -106,6 +138,7 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
     void controls() {
         for (auto& check : providers)
             check->set_sensitive(!busy);
+        if (rules_button) rules_button->set_sensitive(!busy);
         scan_button->set_label(busy ? "Cancel" : "Scan");
         review_button->set_label("Review (" + std::to_string(chosen.size()) + ")");
         review_button->set_sensitive(!busy && !chosen.empty() && !data.errors);
@@ -317,6 +350,84 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             return [s = std::move(result)](Controller& c) mutable { c.show(std::move(s)); };
         });
     }
+    void validate_selection() {
+        auto files = picker.selected();
+        if (busy || files.empty() || files.size() > max_rule_files) return;
+        picker.update(*dialog, true);
+        launch([this, files = std::move(files)](const std::stop_token& token, const EventSink&) {
+            std::string message;
+            try {
+                auto result = services.rules.validate_rules(files, token);
+                message = result.text();
+            } catch (const std::exception& e) {
+                message = display(e.what());
+            }
+            return [message = std::move(message)](Controller& c) {
+                if (!c.dialog->is_presented()) return;
+                c.picker.update(*c.dialog);
+                c.picker.results->set_text(message);
+            };
+        });
+    }
+
+    void open_rules(std::vector<fs::path> files, const std::string& issue) {
+        picker = {};
+        dialog = nk::Dialog::create("Inventory rules");
+        dialog->set_minimum_panel_width(680);
+        auto content = box();
+        content->append(
+            nk::Label::create("Choose reviewed Lua files from ~/.devsweep/rules or the command line."));
+        if (!issue.empty()) content->append(nk::Label::create(issue));
+        auto& active = opts.request.rules;
+        for (const auto& file : active)
+            if (std::find(files.begin(), files.end(), file) == files.end()) files.push_back(file);
+        for (const auto& file : files) {
+            auto check = nk::CheckBox::create(display(file.string()));
+            check->set_checked(std::find(active.begin(), active.end(), file) != active.end());
+            picker.connections.emplace_back(
+                check->on_toggled().connect([this](bool) { picker.update(*dialog); }));
+            content->append(check);
+            picker.choices.emplace_back(file, check);
+        }
+        picker.connections.emplace_back(
+            picker.validate->on_clicked().connect([this] { validate_selection(); }));
+        content->append(picker.validate);
+        picker.results->set_horizontal_size_policy(nk::SizePolicy::Expanding);
+        content->append(picker.results);
+        auto scroll = nk::ScrollArea::create();
+        scroll->set_content(content);
+        dialog->set_content(scroll);
+        dialog->add_button("Cancel", nk::DialogResponse::Cancel);
+        dialog->add_button("Apply", nk::DialogResponse::Accept);
+        dialog->set_default_response(nk::DialogResponse::Cancel);
+        picker.update(*dialog);
+        if (files.empty()) picker.results->set_text("No rules found. Add .lua files and reopen Rules.");
+        response = nk::ScopedConnection(dialog->on_response().connect([this](auto result) {
+            if (busy) {
+                worker.request_stop();
+                return;
+            }
+            if (result != nk::DialogResponse::Accept) return;
+            opts.request.rules = picker.selected();
+            if (!opts.request.roots.empty()) scan();
+        }));
+        dialog->present(window);
+    }
+
+    void manage_rules() {
+        launch([this, files = explicit_rules](const std::stop_token&, const EventSink&) mutable {
+            std::string issue;
+            try {
+                for (const auto& file : services.rules.user_rules())
+                    if (std::find(files.begin(), files.end(), file) == files.end())
+                        files.push_back(file);
+            } catch (const std::exception& e) {
+                issue = display(e.what());
+            }
+            return [files = std::move(files), issue](Controller& c) { c.open_rules(files, issue); };
+        });
+    }
+
     void apply(PlanId id) {
         chosen.clear();
         schedule.scanned(services.now());
@@ -410,6 +521,11 @@ struct Controller : Dashboard, std::enable_shared_from_this<Controller> {
             folder->set_placeholder("Absolute path to a project folder");
             folder->ensure_accessible().set_name("Project folder");
             top->append(folder);
+        }
+        if (services.rules.rules_enabled()) {
+            explicit_rules = opts.request.rules;
+            rules_button = button(top, "Rules", [this] { manage_rules(); });
+            rules_button->set_horizontal_size_policy(nk::SizePolicy::Fixed);
         }
         scan_button = button(top, "Scan", [this] { scan(); });
         scan_button->set_horizontal_size_policy(nk::SizePolicy::Fixed);

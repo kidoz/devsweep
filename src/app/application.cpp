@@ -25,7 +25,10 @@ Application::Application() : components(std::make_unique<Components>()) {
 }
 Application::~Application() = default;
 Options Application::parse(int argc, char** argv, bool desktop) {
-    return options(argc, argv, components->inventory, components->store, desktop);
+    return options(argc, argv, components->inventory, components->store, desktop, &rules());
+}
+RuleService& Application::rules() {
+    return components->inventory;
 }
 Session& Application::session() {
     return components->session;

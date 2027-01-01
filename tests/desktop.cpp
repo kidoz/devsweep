@@ -12,6 +12,7 @@
 #include <nk/platform/window_inspector.h>
 #include <nk/widgets/button.h>
 #include <nk/widgets/chart_view.h>
+#include <nk/widgets/check_box.h>
 #include <nk/widgets/data_table.h>
 #include <nk/widgets/dialog.h>
 #include <nk/widgets/progress_bar.h>
@@ -32,7 +33,7 @@ struct FakeFeed final : ChangeSource {
 template <class T> T* find(nk::Widget* widget, std::string_view label = {}) {
     if (!widget) return nullptr;
     if (auto match = dynamic_cast<T*>(widget)) {
-        if constexpr (std::is_same_v<T, nk::Button>) {
+        if constexpr (std::is_same_v<T, nk::Button> || std::is_same_v<T, nk::CheckBox>) {
             if (match->label() == label) return match;
         } else
             return match;
@@ -71,8 +72,12 @@ esac
     opts.request.roots = {root / "project"};
     opts.request.caches = true;
 #ifdef TEST_LUA
-    opts.request.rules = root / "rules.lua";
-    std::ofstream(*opts.request.rules)
+    auto user_rule = root / ".devsweep/rules/extra.lua";
+    fs::create_directories(user_rule.parent_path());
+    fs::permissions(root / ".devsweep", fs::perms::owner_all);
+    std::ofstream(user_rule) << "return {api_version=2}";
+    opts.request.rules = {root / "rules.lua"};
+    std::ofstream(opts.request.rules.front())
         << R"(return {markers={},detect=function(d) if d.name=="generated" then return "Site" end end})";
 #endif
     Application application;
@@ -80,7 +85,8 @@ esac
     std::ostringstream logs;
     Diagnostics diagnostics(logs);
     opts.log_json = true;
-    DashboardServices services{session, application.settings(), application.history(), diagnostics};
+    DashboardServices services{session, application.settings(), application.history(), diagnostics,
+                               application.rules()};
     auto now = std::chrono::steady_clock::now();
     services.now = [&] { return now; };
     FakeFeed* feed = nullptr;
@@ -183,12 +189,47 @@ esac
             require(std::any_of(session.snapshot().rows.begin(), session.snapshot().rows.end(),
                                 [](const auto& row) { return row.kind == "Python bytecode"; }));
 #ifdef TEST_LUA
-            auto* search = find<nk::TextField>(window.child());
-            search->set_text("generated");
-            require(table->model()->row_count() == 1);
-            table->selection_model()->select(0);
-            require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
-            require(find<nk::TextArea>(window.child())->text().find("Lua: Site") != std::string::npos);
+            if (stage == 4) {
+                auto* search = find<nk::TextField>(window.child());
+                search->set_text("generated");
+                require(table->model()->row_count() == 1);
+                table->selection_model()->select(0);
+                require(!find<nk::Button>(window.child(), "Add to review")->is_sensitive());
+                require(find<nk::TextArea>(window.child())->text().find("Lua: Site") !=
+                        std::string::npos);
+                click("Rules");
+                ++stage;
+                return;
+            }
+            auto* dialog = dashboard_owner->dialog.get();
+            if (stage == 5 || stage == 6) {
+                require(dialog && dialog->is_presented());
+                auto* first = find<nk::CheckBox>(dialog, opts.request.rules.front().string());
+                auto* extra = find<nk::CheckBox>(dialog, user_rule.string());
+                auto* validation = find<nk::Button>(dialog, "Validate selected");
+                require(first && first->is_checked() && extra && validation);
+                if (stage == 5) {
+                    require(!extra->is_checked());
+                    extra->set_checked(true);
+                    require(validation->is_sensitive());
+                    validation->on_clicked().emit();
+                } else {
+                    auto info = find<nk::TextArea>(dialog)->text();
+                    require(info.find("OK") != std::string::npos &&
+                            info.find("api_version") != std::string::npos);
+                    require(bool(window.inspector().capture_debug_screenshot()));
+                    first->set_checked(false);
+                    extra->set_checked(false);
+                    require(!validation->is_sensitive());
+                    previous = session.snapshot().generation;
+                    dialog->close(nk::DialogResponse::Accept);
+                }
+                ++stage;
+                return;
+            }
+            require(table->model()->row_count() == 0 && !session.snapshot().providers.contains("Lua"));
+#else
+            require(!find<nk::Button>(window.child(), "Rules"));
 #endif
             std::cout
                 << "Selection, sort, filter, modal cancellation and confirmed fixture cleanup passed\n";

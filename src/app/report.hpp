@@ -5,6 +5,8 @@
 #include <ostream>
 
 namespace devsweep {
+struct RuleReport;
+std::string report(const RuleReport&);
 bool matches_age(const Finding&, const Options&);
 std::string report(const History&);
 std::string report(const Event&);

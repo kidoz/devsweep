@@ -30,12 +30,21 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
     s.started = std::time(nullptr);
     s.generation = id;
     if (req.roots.empty()) throw std::runtime_error("Select a project root");
-    std::string source;
-    if (req.rules && !stop.stop_requested()) {
-        if (!create_rules) throw std::runtime_error("Lua inventory rules disabled in this build");
-        source = files.read_regular(*req.rules, size_t{64} * 1024);
-        s.providers["Lua"] = "Available";
+    std::vector<std::pair<fs::path, std::string>> sources;
+    if (req.rules.size() > max_rule_files) throw std::runtime_error("Too many inventory rules");
+    if (!req.rules.empty() && !create_rules)
+        throw std::runtime_error("Lua inventory rules disabled in this build");
+    for (const auto& path : req.rules) {
+        if (stop.stop_requested()) break;
+        try {
+            sources.emplace_back(path, files.read_regular(path, max_rule_source));
+        } catch (const std::runtime_error& e) {
+            if (req.rules.size() == 1) throw;
+            ++s.errors;
+            s.issues.emplace_back(e.what());
+        }
     }
+    bool rules_failed = s.errors != 0;
     std::set<fs::path> paths;
     std::set<std::pair<VolumeId, std::uint64_t>> identities;
     for (auto& path : req.roots) {
@@ -93,19 +102,21 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
                 if (stop.stop_requested()) return;
                 try {
                     previous = 0;
-                    std::unique_ptr<InventoryRules> rules;
-                    if (req.rules) {
+                    RuleSet rules;
+                    for (const auto& [path, source] : sources) {
+                        if (stop.stop_requested()) return;
                         try {
-                            rules = create_rules(source, stop);
+                            rules.add(path, create_rules(source, stop));
                         } catch (const std::runtime_error& e) {
-                            // Preserve native findings and manifest discovery on invalid rules.
-                            std::lock_guard lock(guard);
-                            ++s.errors;
-                            s.issues.emplace_back(e.what());
+                            rules.issues.push_back(display(path.string()) + " • " + e.what());
                         }
                     }
-                    auto part = files.scan(root, stop, progress, excluded, rules.get());
+                    auto part =
+                        files.scan(root, stop, progress, excluded, sources.empty() ? nullptr : &rules);
                     std::lock_guard lock(guard);
+                    rules_failed |= !rules.issues.empty();
+                    s.errors += rules.issues.size();
+                    s.issues.insert(s.issues.end(), rules.issues.begin(), rules.issues.end());
                     visited += part.entries - previous;
                     merge(s, part);
                 } catch (const std::exception& e) {
@@ -144,7 +155,7 @@ Snapshot LocalInventory::discover(ScanRequest& req, SnapshotId id, const std::st
         worker();
     } else
         worker();
-    if (req.rules && s.errors) s.providers["Lua"] = "Incomplete inventory";
+    if (!req.rules.empty()) s.providers["Lua"] = rules_failed ? "Incomplete inventory" : "Available";
     providers.enrich(s, req, stop);
     for (auto& f : s.rows) {
         if (stop.stop_requested()) break;

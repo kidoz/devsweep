@@ -45,7 +45,7 @@ bool project_marker(std::string_view name) {
 }
 
 struct Markers {
-    RuleMarkers custom;
+    MarkerSets custom;
     bool python{}, bytecode{}, environment{}, scripts{}, library{};
     bool gradle{}, gradle_output{}, maven{}, maven_output{}, composer{}, autoload{}, packages{};
     bool cargo = false, node = false, dotnet = false;
@@ -230,7 +230,7 @@ struct Walker {
     Progress progress;
     const std::set<fs::path>& excluded;
     bool force, go_build;
-    InventoryRules* rules;
+    RuleSet* rules;
 
     // go clean -cache preserves e.g. README and the trim timestamp.
     bool in_scope(std::string_view name, bool root_level) const {
@@ -289,12 +289,12 @@ struct Walker {
                 }
                 children.emplace_back(name);
                 if (!active) markers.directory(name);
-                if (rules && !active && !candidate) markers.custom.directories |= rules->marker(name);
+                if (rules && !active && !candidate) rules->observe(markers.custom, name, true);
                 record(row, st, name, included && in_scope(name, !active));
                 if (candidate) record(*candidate, st, name);
             } else if (S_ISREG(st.st_mode)) {
                 if (!active) markers.file(name);
-                if (rules && !active && !candidate) markers.custom.files |= rules->marker(name);
+                if (rules && !active && !candidate) rules->observe(markers.custom, name, false);
                 if (force && (project_marker(name) || name == "Cargo.toml" || name == "CMakeLists.txt" ||
                               name == "meson.build" || name.ends_with(".csproj") ||
                               name.ends_with(".fsproj") || name.ends_with(".vbproj")))
@@ -309,20 +309,15 @@ struct Walker {
             if (markers.cargo) result.manifests.push_back(path);
             local.kind = force ? "Measured" : markers.classify(path, parent, !cargo.empty());
             if (rules && !candidate && local.kind.empty() && path != root.root) {
-                try {
-                    auto label = rules->detect(path.filename().native(), markers.custom, parent.custom);
-                    if (!label.empty()) {
-                        local.custom = true;
-                        local.kind = "Lua: " + label;
-                        local.owners = {path.parent_path()};
-                        local.evidence = "Custom inventory rule • " + local.kind;
-                        local.consequence = "Inspect manually. No cleanup action.";
-                        candidate = &local;
-                    }
-                } catch (const std::runtime_error& e) {
-                    rules = nullptr;
-                    ++result.errors;
-                    result.issues.emplace_back(e.what());
+                auto match = rules->detect(path.filename().native(), markers.custom, parent.custom);
+                if (!match.label.empty()) {
+                    local.custom = true;
+                    local.kind = "Lua: " + match.label;
+                    local.owners = {path.parent_path()};
+                    local.evidence =
+                        "Custom inventory rule • " + local.kind + " • " + display(match.file.string());
+                    local.consequence = "Inspect manually. No cleanup action.";
+                    candidate = &local;
                 }
             }
             if (!local.kind.empty()) {
@@ -381,7 +376,7 @@ struct Walker {
 };
 Inventory collect(const fs::path& root, const std::stop_token& stop, Progress progress,
                   const std::set<fs::path>& excluded, bool force, bool go_build = false,
-                  InventoryRules* rules = nullptr) {
+                  RuleSet* rules = nullptr) {
     auto resolved = fs::canonical(root);
     auto dir = open_directory(AT_FDCWD, resolved.c_str());
     auto id = identify(resolved, resolved);
@@ -408,7 +403,7 @@ Volume sample(const fs::path& path, const Settings& settings) {
     return {id, path, space.available, space.capacity, settings.target(id)};
 }
 Inventory scan(const fs::path& root, const std::stop_token& stop, Progress progress,
-               const std::set<fs::path>& excluded, InventoryRules* rules) {
+               const std::set<fs::path>& excluded, RuleSet* rules) {
     return collect(root, stop, std::move(progress), excluded, false, false, rules);
 }
 Finding measure(const fs::path& path, const std::stop_token& stop, Progress progress, bool go_build) {

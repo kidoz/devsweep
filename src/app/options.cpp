@@ -1,9 +1,11 @@
 #include "options.hpp"
 #include "resources.hpp"
+#include "rule_service.hpp"
 #include "state.hpp"
 #include <charconv>
 namespace devsweep {
-Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& store, bool desktop) {
+Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& store, bool desktop,
+                RuleService* rules) {
     Options o;
     int i = 1;
     auto next = [&]() -> std::string {
@@ -20,9 +22,15 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
     };
     o.command = desktop ? "scan" : next();
     auto& r = o.request;
-    r.settings = store.load_settings();
+    const bool validate = o.command == "rules";
+    if (validate) {
+        if (next() != "validate") throw std::runtime_error("Expected rules validate");
+    } else {
+        r.settings = store.load_settings();
+    }
+    bool user_rules = false;
     if ((desktop || o.command == "history") && i == argc) return o;
-    if (o.command != "scan" && o.command != "clean" && o.command != "monitor" &&
+    if (!validate && o.command != "scan" && o.command != "clean" && o.command != "monitor" &&
         o.command != "preview" && o.command != "history")
         throw std::runtime_error("Unknown command");
     const auto previous = r.settings;
@@ -36,12 +44,16 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
             o.log_json = true;
         else if (o.command == "history")
             throw std::runtime_error("Unknown history option");
-        else if (arg == "--rules") {
-            if (r.rules || o.command == "monitor")
-                throw std::runtime_error("Specify one rules file for inventory");
+        else if (arg == "--rules" && o.command != "monitor") {
             auto file = next();
-            if (file.empty()) throw std::runtime_error("Missing rules file");
-            r.rules = fs::absolute(file);
+            if (file.starts_with("--")) throw std::runtime_error("Missing rules file");
+            add_rule_file(r.rules, file);
+        } else if (arg == "--user-rules" && o.command != "monitor") {
+            if (user_rules) throw std::runtime_error("Duplicate --user-rules");
+            user_rules = true;
+        } else if (validate) {
+            if (arg.starts_with('-')) throw std::runtime_error("Unknown validation option " + arg);
+            add_rule_file(r.rules, arg);
         } else if (arg == "--caches")
             r.caches = true;
         else if (arg == "--docker")
@@ -79,7 +91,17 @@ Options options(int argc, char** argv, VolumeSampler& resources, SettingsStore& 
         else
             r.roots.emplace_back(fs::canonical(arg));
     }
-    if (o.command == "history" || (desktop && r.roots.empty() && o.log_json && argc == 2)) return o;
+    if ((validate || user_rules || !r.rules.empty()) && (!rules || !rules->rules_enabled()))
+        throw std::runtime_error("Lua inventory rules disabled in this build");
+    if (user_rules || (validate && r.rules.empty())) {
+        auto files = rules->user_rules();
+        if (files.empty()) throw std::runtime_error("No rules found in ~/.devsweep/rules");
+        for (const auto& file : files)
+            add_rule_file(r.rules, file);
+    }
+    if (validate || o.command == "history" ||
+        (desktop && r.roots.empty() && !persist && (!r.rules.empty() || (o.log_json && argc == 2))))
+        return o;
     if (r.roots.empty() || ((o.command == "clean" || o.command == "preview") && o.selections.empty()))
         throw std::runtime_error("Specify roots and explicitly select cleanup items");
     for (auto& path : r.roots) {

@@ -13,6 +13,35 @@ std::uint32_t InventoryRules::marker(std::string_view name) const {
     return 0;
 }
 
+void RuleSet::add(const fs::path& file, std::unique_ptr<InventoryRules> runtime) {
+    if (!runtime || entries.size() >= max_rule_files)
+        throw std::runtime_error("Invalid inventory rule set");
+    entries.push_back({file, std::move(runtime)});
+}
+
+void RuleSet::observe(MarkerSets& sets, std::string_view name, bool directory) const {
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (!entries[i].runtime) continue;
+        auto& mask = directory ? sets[i].directories : sets[i].files;
+        mask |= entries[i].runtime->marker(name);
+    }
+}
+
+RuleMatch RuleSet::detect(std::string_view name, const MarkerSets& here, const MarkerSets& parent) {
+    for (size_t i = 0; i < entries.size(); ++i) {
+        auto& entry = entries[i];
+        if (!entry.runtime) continue;
+        try {
+            auto label = entry.runtime->detect(name, here[i], parent[i]);
+            if (!label.empty()) return {std::move(label), entry.file};
+        } catch (const std::runtime_error& e) {
+            issues.push_back(display(entry.file.string()) + " • " + e.what());
+            entry.runtime.reset();
+        }
+    }
+    return {};
+}
+
 #ifdef HAVE_LUA
 namespace {
 constexpr size_t memory_limit = size_t{1024} * 1024;
@@ -63,6 +92,13 @@ class LuaRules final : public InventoryRules {
     static int initialize(lua_State* l) {
         lua_call(l, 0, 1);
         if (!lua_istable(l, 1)) return 0;
+        lua_getfield(l, 1, "api_version");
+        if (!lua_isnil(l, -1) && (!lua_isinteger(l, -1) || lua_tointeger(l, -1) != rule_api_version)) {
+            lua_pushboolean(l, 0);
+            lua_pushnil(l);
+            return 2;
+        }
+        lua_pop(l, 1);
         lua_getfield(l, 1, "detect");
         lua_getfield(l, 1, "markers");
         if (!lua_isfunction(l, 2) || !lua_istable(l, 3)) return 0;
@@ -123,9 +159,25 @@ class LuaRules final : public InventoryRules {
         if (!l) throw std::runtime_error("Cannot initialize Lua");
         // No standard libraries, package loader, debug API or host functions.
         lua_pushcfunction(l, initialize);
-        if (luaL_loadbufferx(l, source.data(), source.size(), "rules", "t") != LUA_OK)
-            throw std::runtime_error("Invalid Lua rule source");
+        auto status = luaL_loadbufferx(l, source.data(), source.size(), "=rules", "t");
+        if (status == LUA_ERRMEM) throw std::runtime_error("Lua memory limit exceeded");
+        if (status != LUA_OK) {
+            // Keep the source line number, but never echo script text or Lua error payloads.
+            std::string message = "Invalid Lua rule source";
+            if (lua_type(l, -1) == LUA_TSTRING) {
+                std::string_view detail(lua_tostring(l, -1));
+                if (detail.starts_with("rules:")) {
+                    detail.remove_prefix(6);
+                    auto end = detail.find_first_not_of("0123456789");
+                    if (end > 0 && end <= 6 && detail[end] == ':')
+                        message += " at line " + std::string(detail.substr(0, end));
+                }
+            }
+            throw std::runtime_error(message);
+        }
         call(1, 2);
+        if (lua_isboolean(l, 1))
+            throw std::runtime_error("Unsupported Lua api_version (expected integer 1)");
         if (!lua_isfunction(l, 1))
             throw std::runtime_error("Expected Lua detect function and up to 32 markers");
         for (size_t i = 1; i <= lua_rawlen(l, 2); ++i) {

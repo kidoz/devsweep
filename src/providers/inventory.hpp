@@ -6,6 +6,6 @@ DirectoryId identify(const fs::path& root, const fs::path& path);
 Volume sample(const fs::path& path, const Settings& settings = {});
 using Progress = std::function<void(std::size_t)>;
 Inventory scan(const fs::path&, const std::stop_token& = {}, Progress = {},
-               const std::set<fs::path>& excluded = {}, InventoryRules* rules = nullptr);
+               const std::set<fs::path>& excluded = {}, RuleSet* rules = nullptr);
 Finding measure(const fs::path&, const std::stop_token&, Progress = {}, bool go_build = false);
 } // namespace devsweep

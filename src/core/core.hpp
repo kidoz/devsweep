@@ -110,10 +110,12 @@ struct Settings {
     }
     bool operator==(const Settings&) const = default;
 };
+inline constexpr size_t max_rule_files = 16;
+inline constexpr int rule_api_version = 1;
 struct ScanRequest {
     std::vector<fs::path> roots;
     Settings settings;
-    std::optional<fs::path> rules;
+    std::vector<fs::path> rules;
     bool caches{}, docker{}, temporary{}, trust_cargo{};
     std::chrono::milliseconds timeout{10000};
 };

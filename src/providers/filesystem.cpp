@@ -1,4 +1,5 @@
 #include "filesystem.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -10,6 +11,28 @@ fs::path NativeFilesystem::home() const {
     auto path = std::getenv("HOME");
     if (!path || !fs::path(path).is_absolute()) throw std::runtime_error("Missing home directory");
     return fs::canonical(path);
+}
+std::vector<fs::path> NativeFilesystem::user_rules() const {
+    auto dir = home();
+    for (auto part : {".devsweep", "rules"}) {
+        dir /= part;
+        auto type = fs::symlink_status(dir);
+        if (!fs::exists(type)) return {};
+        if (!fs::is_directory(type))
+            throw std::runtime_error("Expected a real ~/.devsweep/rules directory");
+    }
+    std::vector<fs::path> paths;
+    for (const auto& item : fs::directory_iterator(dir)) {
+        const auto& file = item.path();
+        if (file.extension() != ".lua" || file.filename().native().starts_with('.') ||
+            !fs::is_regular_file(item.symlink_status()))
+            continue;
+        if (paths.size() >= max_rule_files)
+            throw std::runtime_error("Too many user rules. Select individual files with --rules.");
+        paths.push_back(file);
+    }
+    std::sort(paths.begin(), paths.end());
+    return paths;
 }
 fs::path NativeFilesystem::canonical(const fs::path& path) const {
     return fs::canonical(path);
@@ -28,7 +51,7 @@ Volume NativeFilesystem::sample(const fs::path& path, const Settings& settings) 
 }
 Inventory NativeFilesystem::scan(const fs::path& root, const std::stop_token& stop,
                                  const Progress& progress, const std::set<fs::path>& excluded,
-                                 InventoryRules* rules) const {
+                                 RuleSet* rules) const {
     return devsweep::scan(root, stop, progress, excluded, rules);
 }
 Finding NativeFilesystem::measure(const fs::path& path, const std::stop_token& stop,

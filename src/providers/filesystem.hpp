@@ -8,6 +8,7 @@ using VisitEntry = std::function<void(const fs::path&, fs::file_type)>;
 class Filesystem {
   public:
     virtual ~Filesystem() = default;
+    virtual std::vector<fs::path> user_rules() const = 0;
     virtual fs::path home() const = 0;
     virtual fs::path canonical(const fs::path&) const = 0;
     virtual fs::file_status status(const fs::path&, bool follow = true) const = 0;
@@ -15,7 +16,7 @@ class Filesystem {
     virtual Bytes available(const fs::path&) const = 0;
     virtual Volume sample(const fs::path&, const Settings& = {}) const = 0;
     virtual Inventory scan(const fs::path&, const std::stop_token&, const Progress&,
-                           const std::set<fs::path>& excluded, InventoryRules*) const = 0;
+                           const std::set<fs::path>& excluded, RuleSet*) const = 0;
     virtual Finding measure(const fs::path&, const std::stop_token&, const Progress& = {},
                             bool go_build = false) const = 0;
     virtual std::string installation(const fs::path&) const = 0;
@@ -32,13 +33,14 @@ class Filesystem {
 class NativeFilesystem final : public Filesystem {
   public:
     fs::path home() const override;
+    std::vector<fs::path> user_rules() const override;
     fs::path canonical(const fs::path&) const override;
     fs::file_status status(const fs::path&, bool follow) const override;
     DirectoryId identify(const fs::path&, const fs::path&) const override;
     Bytes available(const fs::path&) const override;
     Volume sample(const fs::path&, const Settings&) const override;
     Inventory scan(const fs::path&, const std::stop_token&, const Progress&, const std::set<fs::path>&,
-                   InventoryRules*) const override;
+                   RuleSet*) const override;
     Finding measure(const fs::path&, const std::stop_token&, const Progress&,
                     bool go_build) const override;
     std::string installation(const fs::path&) const override;

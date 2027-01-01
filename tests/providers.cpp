@@ -23,6 +23,7 @@ template <class F> void reject(F attempt) {
 struct VirtualFiles final : Filesystem {
     const fs::path cache = "/virtual/cache/go-build";
     bool linked{}, changed{}, unavailable{};
+    std::vector<fs::path> user_rules() const override { return {"/virtual/rules"}; }
     fs::path home() const override { return "/virtual"; }
     fs::path canonical(const fs::path& path) const override { return path; }
     fs::file_status status(const fs::path& path, bool follow) const override {
@@ -37,8 +38,8 @@ struct VirtualFiles final : Filesystem {
         return {7, path, GiB, 100 * GiB, 50 * GiB};
     }
     Inventory scan(const fs::path&, const std::stop_token&, const Progress&,
-                   const std::set<fs::path>& excluded, InventoryRules* rules) const override {
-        if (rules) require(rules->detect("dir", {}, {}) == "Fake");
+                   const std::set<fs::path>& excluded, RuleSet* rules) const override {
+        if (rules) require(rules->detect("dir", {}, {}).label == "Fake");
         if (unavailable) throw std::runtime_error("No access");
         Inventory result;
         result.entries = excluded.contains(cache) ? 1 : 0;
@@ -110,9 +111,16 @@ void exercise_rules() {
     });
     ScanRequest req;
     req.roots = {"/virtual/project"};
-    req.rules = "/virtual/rules";
+    req.rules = {"/virtual/rules"};
     auto snap = inventory.discover(req, 1, {}, {});
     require(calls == 1 && snap.errors == 0 && runner.calls == 0);
+    const RuleService& service = inventory;
+    require(service.rules_enabled() && service.user_rules() == req.rules);
+    require(service.validate_rules(req.rules, {}).valid() && calls == 2 && runner.calls == 0);
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    reject([&] { service.validate_rules(req.rules, cancelled.get_token()); });
+    require(calls == 2);
     if (auto create = lua_rules()) {
         std::stop_source stop;
         auto rules =

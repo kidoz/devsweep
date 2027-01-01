@@ -1,4 +1,5 @@
 #include "report.hpp"
+#include "rule_service.hpp"
 #include <json.h>
 #include <memory>
 #include <mutex>
@@ -161,6 +162,20 @@ std::string report(const Event& e) {
     put(doc.get(), "message", e.message);
     number(doc.get(), "time", std::time(nullptr));
     if (e.sample) volume(doc.get(), *e.sample);
+    return encode(doc);
+}
+std::string report(const RuleReport& result) {
+    auto doc = document("rules");
+    auto root = doc.get();
+    number(root, "api_version", rule_api_version);
+    flag(root, "valid", result.valid());
+    auto entries = list(root, "rules");
+    for (const auto& check : result.checks) {
+        auto row = item(entries);
+        put(row, "path", check.file.string());
+        flag(row, "valid", check.error.empty());
+        put(row, "error", check.error);
+    }
     return encode(doc);
 }
 std::string report(const History& history) {

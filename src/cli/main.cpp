@@ -64,6 +64,16 @@ int main(int argc, char** argv) {
         auto o = application.parse(argc, argv);
         json = o.json;
         log = o.log_json;
+        if (o.command == "rules") {
+            auto result = application.rules().validate_rules(o.request.rules, {});
+            bool valid = result.valid();
+            if (log) diagnostics.event("rules", result.checks.size(), valid ? "valid" : "invalid");
+            if (json)
+                std::cout << report(result) << '\n';
+            else
+                std::cout << result.text();
+            return valid ? 0 : 1;
+        }
         auto& session = application.session();
         if (o.command == "history") {
             auto history = application.history().read_history();
@@ -169,12 +179,14 @@ int main(int argc, char** argv) {
         else if (!log)
             std::cerr << display(e.what())
                       << "\nUsage: devsweep scan|monitor|preview|clean ROOT... [--select PATH_OR_ID] "
-                         "[--rules FILE] [--caches] [--docker] [--temp] [--trust-cargo] [--days N] "
+                         "[--rules FILE]... [--user-rules] [--caches] [--docker] [--temp] "
+                         "[--trust-cargo] [--days N] "
                          "[--pin PATH] "
                          "[--unpin PATH] "
                          "[--target-gib N] [--monitor-seconds N] [--progress] [--timeout-ms N] [--json] "
                          "[--log-json]\n       "
-                         "devsweep history [--json] [--log-json]\n";
+                         "devsweep history [--json] [--log-json]\n       "
+                         "devsweep rules validate [FILE...] [--user-rules] [--json] [--log-json]\n";
         return 2;
     }
 }
