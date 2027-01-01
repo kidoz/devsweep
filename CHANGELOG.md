@@ -1,5 +1,11 @@
 # DevSweep changes
 
+## 0.10.0
+
+- Skip per-file metadata requests in verified flat source folders and use persistent directory hints on desktop restart.
+- Pace adaptive Linux scans when CPU or storage stalls rise.
+- Use generational garbage collection for embedded Lua and compare large scan results with a baseline CLI.
+
 ## 0.9.0
 
 - Wake the CLI interrupt watcher immediately when a scan finishes.
