@@ -18,7 +18,9 @@ bool safe_cache(const Filesystem& files, const fs::path& path, const std::vector
         if (within(root, path)) return false;
     for (auto parent = path; parent != parent.root_path(); parent = parent.parent_path()) {
         for (auto name :
-             {".git", "Cargo.toml", "package.json", "go.mod", "CMakeLists.txt", "meson.build"})
+             {".git", "Cargo.toml", "package.json", "go.mod", "pyproject.toml", "pyvenv.cfg", "setup.py",
+              "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "pom.xml",
+              "composer.json", "CMakeLists.txt", "meson.build"})
             if (files.exists(parent / name)) return false;
     }
     return true;

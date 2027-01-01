@@ -35,7 +35,18 @@ Directory open_directory(int parent, const char* name) {
     return result;
 }
 
+bool gradle_manifest(std::string_view name) {
+    return name == "build.gradle" || name == "build.gradle.kts" || name == "settings.gradle" ||
+           name == "settings.gradle.kts";
+}
+bool project_marker(std::string_view name) {
+    return gradle_manifest(name) || name == "pom.xml" || name == "composer.json" ||
+           name == "pyproject.toml" || name == "pyvenv.cfg" || name == "setup.py";
+}
+
 struct Markers {
+    bool python{}, bytecode{}, environment{}, scripts{}, library{};
+    bool gradle{}, gradle_output{}, maven{}, maven_output{}, composer{}, autoload{}, packages{};
     bool cargo = false, node = false, dotnet = false;
     bool cargo_lock = false, build = false, incremental = false;
     bool fingerprint = false, deps = false, meson_info = false, meson_private = false;
@@ -49,6 +60,13 @@ struct Markers {
             manager = name;
         if (name.ends_with(".csproj") || name.ends_with(".fsproj") || name.ends_with(".vbproj"))
             project = name;
+        python |= name.ends_with(".py") || name == "pyproject.toml";
+        bytecode |= name.ends_with(".pyc");
+        environment |= name == "pyvenv.cfg";
+        gradle |= gradle_manifest(name);
+        maven |= name == "pom.xml";
+        composer |= name == "composer.json";
+        autoload |= name == "autoload.php";
         source |= name == "CMakeLists.txt" || name == "meson.build";
         config |= name == "project.assets.json";
         cargo |= name == "Cargo.toml";
@@ -60,6 +78,11 @@ struct Markers {
 
     void directory(std::string_view name) {
         config |= name == "Debug" || name == "Release";
+        scripts |= name == "bin" || name == "Scripts";
+        library |= name == "lib" || name == "Lib";
+        gradle_output |= name == "classes" || name == "outputs" || name == "kotlin";
+        maven_output |= name == "classes" || name == "maven-status" || name == "surefire-reports";
+        packages |= name == "composer";
         fingerprint |= name == ".fingerprint";
         build |= name == "build";
         incremental |= name == "incremental";
@@ -75,6 +98,11 @@ struct Markers {
         if (in_target && (name == "debug" || name == "release") && cargo_layout) return "Cargo";
         if (parent.node && name == "node_modules") return "Node";
         if (parent.dotnet && (name == "bin" || name == "obj")) return ".NET";
+        if (environment && scripts && library) return "Python venv";
+        if (parent.python && name == "__pycache__" && bytecode) return "Python bytecode";
+        if (parent.gradle && name == "build" && gradle_output) return "Gradle";
+        if (parent.maven && name == "target" && maven_output) return "Maven";
+        if (parent.composer && name == "vendor" && autoload && packages) return "Composer";
         if (meson_info && meson_private) return "Meson";
         if (cmake_cache && cmake_files) return "CMake";
         return {};
@@ -99,6 +127,19 @@ void describe(Finding& row, const Markers& self, const Markers& parent, const fs
         owner = cargo;
         row.evidence = "Cargo.toml and profile markers";
         row.consequence = "Recompile development builds. A trusted idle workspace is required.";
+    } else if (row.kind == "Python venv") {
+        row.evidence = "pyvenv.cfg with scripts and library directories";
+        row.consequence = "Local packages and environment settings may be unique.";
+    } else if (row.kind == "Python bytecode") {
+        row.evidence = "Python source or pyproject.toml and cached .pyc files";
+        row.consequence = "Bytecode may need regeneration.";
+    } else if (row.kind == "Gradle") {
+        row.evidence = "Gradle build or settings file and generated build directories";
+    } else if (row.kind == "Maven") {
+        row.evidence = "pom.xml and generated target directories";
+    } else if (row.kind == "Composer") {
+        row.evidence = "composer.json with vendor/autoload.php and vendor/composer";
+        row.consequence = "Local vendor changes may be irreplaceable.";
     } else if (row.kind == "Node") {
         auto manifest = prefix(owner / "package.json");
         row.evidence =
@@ -248,7 +289,7 @@ struct Walker {
                 record(row, st, name, included && in_scope(name, !active));
             } else if (S_ISREG(st.st_mode)) {
                 if (!active) markers.file(name);
-                if (force && (name == "Cargo.toml" || name == "CMakeLists.txt" ||
+                if (force && (project_marker(name) || name == "Cargo.toml" || name == "CMakeLists.txt" ||
                               name == "meson.build" || name.ends_with(".csproj") ||
                               name.ends_with(".fsproj") || name.ends_with(".vbproj")))
                     row.unsafe = true;
